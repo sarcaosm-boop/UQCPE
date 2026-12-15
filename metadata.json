@@ -1,0 +1,6 @@
+{
+  "name": "Bitcoin 5-Minute Roller Widget",
+  "description": "Aplikasi PWA Android Home-Screen Widget interaktif untuk prediksi arah BTC/USDT kelipatan 5 menit menggunakan algoritma fisika-kuantum UQCPE-5m (Split-Step Fourier Gross-Pitaevskii-Bohmian) dan data candlestick 1-menit real-time.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
