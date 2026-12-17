@@ -4,11 +4,13 @@ import type { Direction } from '../types/roller';
 interface DirectionIndicatorProps {
   direction: Direction | null;
   muted?: boolean;
+  hideRightArrow?: boolean;
 }
 
 export const DirectionIndicator: React.FC<DirectionIndicatorProps> = ({
   direction,
   muted = false,
+  hideRightArrow = false,
 }) => {
   if (!direction) {
     return (
@@ -59,9 +61,11 @@ export const DirectionIndicator: React.FC<DirectionIndicatorProps> = ({
       <span className="font-mono-tabular text-xs font-bold tracking-wide text-[#E6EDF3]">
         {direction}
       </span>
-      <span className="text-xs font-medium text-[#8B949E]" aria-hidden="true">
-        →
-      </span>
+      {!hideRightArrow && (
+        <span className="text-xs font-medium text-[#8B949E]" aria-hidden="true">
+          →
+        </span>
+      )}
     </div>
   );
 };

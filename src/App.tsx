@@ -5,9 +5,7 @@ import { PhysicsTelemetryBar } from './components/PhysicsTelemetryBar';
 import {
   clearPersistedRollerData,
   evaluateSlotOutcome,
-  findCloseForSlot,
   findOpenSlotBerjalan,
-  FIVE_MINUTES_MS,
   getSlotEndMs,
   getSlotStartMs,
   loadPersistedRollerData,
@@ -16,7 +14,10 @@ import {
   reconcileElapsedSlots,
   savePersistedRollerData,
 } from './engine/rollerState';
-import { hitungPrediksi } from './engine/uqcpe5m';
+import {
+  hitungProbabilitasBerjalan,
+  kunciPrediksiSebelumSlot,
+} from './engine/uqcpe5m';
 import { useOnlineStatus } from './hooks/usePWAInstall';
 import {
   fetchLatestCandles1m,
@@ -36,7 +37,8 @@ export default function App() {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [simOffsetMs, setSimOffsetMs] = useState<number>(0);
   const [livePrice, setLivePrice] = useState<number>(0);
-  const [dataSource, setDataSource] = useState<DataSourceType>('binance-vision');
+  const [dataSource, setDataSource] =
+    useState<DataSourceType>('binance-vision');
   const [history, setHistory] = useState<HistorySlotEntry[]>([]);
   const [activeSlot, setActiveSlot] = useState<ActiveSlotState | null>(null);
   const [physics, setPhysics] = useState<UqcpePhysicsParams | null>(null);
@@ -85,6 +87,58 @@ export default function App() {
     []
   );
 
+  /**
+   * Mengunci slot baru menggunakan Phase 1 (kunciPrediksiSebelumSlot)
+   * berdasarkan candle yang SUDAH TERTUTUP sebelum slotStartMs.
+   */
+  const lockNewSlot = useCallback(
+    (
+      allCandles: Candle1m[],
+      slotStartMs: number,
+      slotEndMs: number,
+      openPrice: number,
+      currentNowMs: number
+    ): { active: ActiveSlotState; physics: UqcpePhysicsParams } => {
+      const closedBeforeSlot = allCandles.filter(
+        (c) => c.timestamp < slotStartMs
+      );
+      const locked = kunciPrediksiSebelumSlot(
+        closedBeforeSlot.length > 0 ? closedBeforeSlot : allCandles,
+        openPrice
+      );
+
+      // Hitung probabilitas berjalan pada menit saat ini tanpa mengubah arah terkunci
+      const running = hitungProbabilitasBerjalan(
+        allCandles,
+        currentNowMs,
+        slotEndMs,
+        openPrice,
+        locked.currentSlot
+      );
+
+      return {
+        active: {
+          slotStartMs,
+          slotEndMs,
+          openPrice,
+          currentPrediction: locked.currentSlot,
+          next5mPrediction: locked.next5mSlot,
+          next10mPrediction: locked.next10mSlot,
+          initialWinProbPct: locked.initialWinProbPct,
+          next5mConfidencePct: locked.next5mConfidencePct,
+          next10mConfidencePct: locked.next10mConfidencePct,
+          winProbabilityPct: running.winProbabilityPct,
+          lossProbabilityPct: running.lossProbabilityPct,
+          whaleTrapSignal: locked.whaleTrapSignal,
+          lastEvaluatedMinuteMs:
+            Math.floor(currentNowMs / ONE_MINUTE_MS) * ONE_MINUTE_MS,
+        },
+        physics: running.physics,
+      };
+    },
+    []
+  );
+
   const syncWithLiveFeed = useCallback(
     async (isInitialMount = false) => {
       if (isFetchingRef.current) return;
@@ -109,7 +163,6 @@ export default function App() {
         if (isInitialMount) {
           const persisted = loadPersistedRollerData();
           if (!persisted) {
-            // Instant Backfill: 3 slot kelipatan 5 menit sebelumnya
             workingHistory = performInstantBackfill(freshCandles, currentNowMs);
             currentActive = null;
           } else {
@@ -122,7 +175,6 @@ export default function App() {
             currentActive = persisted.activeSlot;
           }
         } else if (currentActive && currentActive.slotEndMs <= slotStartMs) {
-          // 5-minute slot closed in real time
           workingHistory = reconcileElapsedSlots(
             workingHistory,
             currentActive,
@@ -132,22 +184,69 @@ export default function App() {
           currentActive = null;
         }
 
-        const openPrice =
-          currentActive && currentActive.slotEndMs === slotEndMs
-            ? currentActive.openPrice
-            : findOpenSlotBerjalan(freshCandles, slotStartMs);
+        let nextActive: ActiveSlotState;
+        let nextPhysics: UqcpePhysicsParams;
 
-        const pred = hitungPrediksi(freshCandles, currentNowMs, openPrice);
+        if (currentActive && currentActive.slotEndMs === slotEndMs) {
+          // Migrasi otomatis state lama dari localStorage jika keyakinan awal belum tersimpan
+          const needsConfidenceMigration =
+            currentActive.winProbabilityPct === undefined ||
+            currentActive.initialWinProbPct === undefined ||
+            currentActive.next5mConfidencePct === undefined ||
+            currentActive.next10mConfidencePct === undefined;
 
-        const nextActive: ActiveSlotState = {
-          slotStartMs,
-          slotEndMs,
-          openPrice,
-          currentPrediction: pred.currentSlot,
-          next5mPrediction: pred.next5mSlot,
-          next10mPrediction: pred.next10mSlot,
-          lastEvaluatedMinuteMs: minuteBucketMs,
-        };
+          let initialWinProbPct = currentActive.initialWinProbPct;
+          let next5mConfidencePct = currentActive.next5mConfidencePct;
+          let next10mConfidencePct = currentActive.next10mConfidencePct;
+
+          if (needsConfidenceMigration) {
+            const closedBeforeSlot = freshCandles.filter(
+              (c) => c.timestamp < slotStartMs
+            );
+            const recomputedPre = kunciPrediksiSebelumSlot(
+              closedBeforeSlot.length > 0 ? closedBeforeSlot : freshCandles,
+              currentActive.openPrice
+            );
+            initialWinProbPct =
+              initialWinProbPct ?? recomputedPre.initialWinProbPct;
+            next5mConfidencePct =
+              next5mConfidencePct ?? recomputedPre.next5mConfidencePct;
+            next10mConfidencePct =
+              next10mConfidencePct ?? recomputedPre.next10mConfidencePct;
+          }
+
+          // Slot masih berjalan: arah TERKUNCI tidak diubah, hanya update probabilitas live
+          const running = hitungProbabilitasBerjalan(
+            freshCandles,
+            currentNowMs,
+            slotEndMs,
+            currentActive.openPrice,
+            currentActive.currentPrediction
+          );
+          nextActive = {
+            ...currentActive,
+            initialWinProbPct: initialWinProbPct ?? 50,
+            next5mConfidencePct: next5mConfidencePct ?? 50,
+            next10mConfidencePct: next10mConfidencePct ?? 50,
+            whaleTrapSignal: currentActive.whaleTrapSignal ?? 'NONE',
+            winProbabilityPct: running.winProbabilityPct,
+            lossProbabilityPct: running.lossProbabilityPct,
+            lastEvaluatedMinuteMs: minuteBucketMs,
+          };
+          nextPhysics = running.physics;
+        } else {
+          // Slot baru dimulai: kunci arah pra-slot dari candle tertutup sebelumnya
+          const openPrice = findOpenSlotBerjalan(freshCandles, slotStartMs);
+          const lockedResult = lockNewSlot(
+            freshCandles,
+            slotStartMs,
+            slotEndMs,
+            openPrice,
+            currentNowMs
+          );
+          nextActive = lockedResult.active;
+          nextPhysics = lockedResult.physics;
+        }
 
         lastProcessedMinuteRef.current = minuteBucketMs;
         setNowMs(currentNowMs);
@@ -155,7 +254,7 @@ export default function App() {
           workingHistory,
           nextActive,
           freshCandles,
-          pred.physics,
+          nextPhysics,
           latestPrice,
           true
         );
@@ -164,20 +263,23 @@ export default function App() {
         setIsLoading(false);
       }
     },
-    [commitState]
+    [commitState, lockNewSlot]
   );
 
-  // Initial load + backfill
+  // Initial load + instant backfill
   useEffect(() => {
     void syncWithLiveFeed(true);
   }, [syncWithLiveFeed]);
 
-  // Real-time 1s clock watcher for exact :00 minute tick & 5m roller shift + 15s live price refresh
+  // Real-time 1s clock watcher for exact :00 minute tick (+650ms close settle) & 15s live price refresh
   useEffect(() => {
     let priceTickCounter = 0;
+    let minuteDelayTimer: number | null = null;
 
     const timer = window.setInterval(() => {
       const effectiveNow = Date.now() + simOffsetMsRef.current;
+      setNowMs(effectiveNow);
+
       const minuteBucketMs =
         Math.floor(effectiveNow / ONE_MINUTE_MS) * ONE_MINUTE_MS;
 
@@ -185,10 +287,15 @@ export default function App() {
         if (minuteBucketMs > lastProcessedMinuteRef.current) {
           lastProcessedMinuteRef.current = minuteBucketMs;
           priceTickCounter = 0;
-          void syncWithLiveFeed(false);
+          if (minuteDelayTimer !== null) {
+            window.clearTimeout(minuteDelayTimer);
+          }
+          // Jeda 650ms setelah pergantian menit :00 agar candle Binance 100% tertutup di server
+          minuteDelayTimer = window.setTimeout(() => {
+            void syncWithLiveFeed(false);
+          }, 650);
         } else {
           priceTickCounter += 1;
-          // Refresh live BTC/USDT price every 15s between :00 ticks
           if (priceTickCounter >= 15 && !isFetchingRef.current) {
             priceTickCounter = 0;
             void fetchLatestCandles1m(effectiveNow).then((res) => {
@@ -205,7 +312,12 @@ export default function App() {
       }
     }, 1000);
 
-    return () => window.clearInterval(timer);
+    return () => {
+      window.clearInterval(timer);
+      if (minuteDelayTimer !== null) {
+        window.clearTimeout(minuteDelayTimer);
+      }
+    };
   }, [syncWithLiveFeed]);
 
   // Step forward 1 simulated minute
@@ -226,13 +338,12 @@ export default function App() {
       const latestCandle = nextCandles[nextCandles.length - 1];
 
       let nextHistory = baseHistory;
-      let nextSlotStartMs = baseActive.slotStartMs;
-      let nextSlotEndMs = baseActive.slotEndMs;
-      let nextOpenPrice = baseActive.openPrice;
+      let nextActive: ActiveSlotState;
+      let nextPhysics: UqcpePhysicsParams;
 
-      // Did we cross a 5-minute boundary?
       if (nextNowMs >= baseActive.slotEndMs) {
-        const closePrice = latestCandle.open; // Close of previous 5m slot = open of new slot minute
+        // Evaluasi & tutup slot sebelumnya
+        const closePrice = latestCandle.open;
         const status = evaluateSlotOutcome(
           baseActive.currentPrediction,
           baseActive.openPrice,
@@ -252,36 +363,52 @@ export default function App() {
               predictedDirection: baseActive.currentPrediction,
               status,
               evaluatedAtMs: baseActive.slotEndMs,
+              whaleTrapSignal: baseActive.whaleTrapSignal,
             },
           ];
         }
-        nextSlotStartMs = getSlotStartMs(nextNowMs);
-        nextSlotEndMs = getSlotEndMs(nextNowMs);
-        nextOpenPrice = latestCandle.open;
-      }
 
-      const pred = hitungPrediksi(nextCandles, nextNowMs, nextOpenPrice);
-      const nextActive: ActiveSlotState = {
-        slotStartMs: nextSlotStartMs,
-        slotEndMs: nextSlotEndMs,
-        openPrice: nextOpenPrice,
-        currentPrediction: pred.currentSlot,
-        next5mPrediction: pred.next5mSlot,
-        next10mPrediction: pred.next10mSlot,
-        lastEvaluatedMinuteMs:
-          Math.floor(nextNowMs / ONE_MINUTE_MS) * ONE_MINUTE_MS,
-      };
+        // Kunci prediksi baru untuk slot berikutnya (Phase 1)
+        const nextSlotStartMs = getSlotStartMs(nextNowMs);
+        const nextSlotEndMs = getSlotEndMs(nextNowMs);
+        const lockedResult = lockNewSlot(
+          nextCandles,
+          nextSlotStartMs,
+          nextSlotEndMs,
+          latestCandle.open,
+          nextNowMs
+        );
+        nextActive = lockedResult.active;
+        nextPhysics = lockedResult.physics;
+      } else {
+        // Masih di dalam slot: pertahankan arah terkunci, perbarui probabilitas live (Phase 2)
+        const running = hitungProbabilitasBerjalan(
+          nextCandles,
+          nextNowMs,
+          baseActive.slotEndMs,
+          baseActive.openPrice,
+          baseActive.currentPrediction
+        );
+        nextActive = {
+          ...baseActive,
+          winProbabilityPct: running.winProbabilityPct,
+          lossProbabilityPct: running.lossProbabilityPct,
+          lastEvaluatedMinuteMs:
+            Math.floor(nextNowMs / ONE_MINUTE_MS) * ONE_MINUTE_MS,
+        };
+        nextPhysics = running.physics;
+      }
 
       return {
         nextNowMs,
         nextCandles,
         nextHistory,
         nextActive,
-        nextPhysics: pred.physics,
+        nextPhysics,
         nextLivePrice: latestCandle.close,
       };
     },
-    []
+    [lockNewSlot]
   );
 
   const handleSimulatePlus1m = () => {
@@ -337,7 +464,8 @@ export default function App() {
         Math.min(
           5,
           Math.ceil(
-            (targetEndMs - Math.floor(workingNow / ONE_MINUTE_MS) * ONE_MINUTE_MS) /
+            (targetEndMs -
+              Math.floor(workingNow / ONE_MINUTE_MS) * ONE_MINUTE_MS) /
               ONE_MINUTE_MS
           )
         )
@@ -424,6 +552,7 @@ export default function App() {
 
         <PhysicsTelemetryBar
           physics={physics}
+          whaleTrapSignal={activeSlot?.whaleTrapSignal ?? 'NONE'}
           dataSource={dataSource}
           simOffsetMinutes={Math.round(simOffsetMs / ONE_MINUTE_MS)}
           isSimulating={isSimulating}

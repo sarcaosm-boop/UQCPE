@@ -1,8 +1,19 @@
-export type Direction = 'UP' | 'DOWN';
+export type ArahPrediksi = 'UP' | 'DOWN';
+export type Direction = ArahPrediksi;
 
-export type SlotOutcome = 'BENAR' | 'SALAH';
+export type SlotOutcome = 'BENAR' | 'SALAH' | 'SERI';
 
-export type DataSourceType = 'binance-vision' | 'binance-api' | 'offline-gbm' | 'simulation';
+export type WhaleTrapSignal =
+  | 'NONE'
+  | 'BULL_TRAP_SHORT'
+  | 'BEAR_TRAP_LONG'
+  | 'ABSORPTION';
+
+export type DataSourceType =
+  | 'binance-vision'
+  | 'binance-api'
+  | 'offline-gbm'
+  | 'simulation';
 
 export interface Candle1m {
   timestamp: number;
@@ -16,28 +27,8 @@ export interface Candle1m {
 export interface UqcpePhysicsParams {
   hbar_5m: number;
   v_drift: number;
-  tilt_total: number;
+  tilt: number;
   expectedMoveBps: number;
-  std_1m: number;
-  avgRangeRatio: number;
-  relVol: number;
-  ofiProxy5m: number;
-  ema9: number;
-  ema21: number;
-  vwap30: number;
-  fraksiSisaSlot: number;
-}
-
-export interface PredictionResult {
-  currentSlot: Direction;
-  next5mSlot: Direction;
-  next10mSlot: Direction;
-  P_pred_current: number;
-  P_pred_next5m: number;
-  P_pred_next10m: number;
-  hargaSekarang: number;
-  openSlotBerjalan: number;
-  physics: UqcpePhysicsParams;
 }
 
 export interface HistorySlotEntry {
@@ -45,19 +36,26 @@ export interface HistorySlotEntry {
   slotEndMs: number;
   openPrice: number;
   closePrice: number;
-  predictedDirection: Direction;
+  predictedDirection: ArahPrediksi;
   status: SlotOutcome;
   evaluatedAtMs: number;
   isBackfilled?: boolean;
+  whaleTrapSignal?: WhaleTrapSignal;
 }
 
 export interface ActiveSlotState {
   slotStartMs: number;
   slotEndMs: number;
   openPrice: number;
-  currentPrediction: Direction;
-  next5mPrediction: Direction;
-  next10mPrediction: Direction;
+  currentPrediction: ArahPrediksi;
+  next5mPrediction: ArahPrediksi;
+  next10mPrediction: ArahPrediksi;
+  initialWinProbPct: number;
+  next5mConfidencePct: number;
+  next10mConfidencePct: number;
+  winProbabilityPct: number;   // Persentase peluang BENAR (1% - 99%)
+  lossProbabilityPct: number;  // Persentase peluang SALAH (100 - winProbabilityPct)
+  whaleTrapSignal?: WhaleTrapSignal;
   lastEvaluatedMinuteMs: number;
 }
 

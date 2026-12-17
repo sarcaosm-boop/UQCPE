@@ -1,9 +1,12 @@
 import React from 'react';
 import {
+  computeAccuracyStats,
+  FIVE_MINUTES_MS,
   formatIndonesianDateUpper,
+  formatRemainingMMSS,
   formatSlotHHMM,
   formatUSD,
-  FIVE_MINUTES_MS,
+  formatWhaleLabel,
 } from '../engine/rollerState';
 import type { ActiveSlotState, HistorySlotEntry } from '../types/roller';
 import { DirectionIndicator } from './DirectionIndicator';
@@ -28,31 +31,55 @@ export const BitcoinRollerWidget: React.FC<BitcoinRollerWidgetProps> = ({
   const dateLabel = formatIndonesianDateUpper(nowMs);
   const currentRunningHHMM = formatSlotHHMM(nowMs);
 
-  // Last 3 completed slots (chronological top-to-bottom: oldest -> newest of the 3)
   const recentThree = history.slice(-3);
   const paddedHistory: (HistorySlotEntry | null)[] =
     recentThree.length < 3
       ? [...Array(3 - recentThree.length).fill(null), ...recentThree]
       : recentThree;
 
-  // Accuracy metrics computed from all evaluated history
-  const totalEvaluated = history.length;
-  const totalBenar = history.filter((h) => h.status === 'BENAR').length;
-  const totalSalah = totalEvaluated - totalBenar;
-  const accuracyPct =
-    totalEvaluated > 0 ? Math.round((totalBenar / totalEvaluated) * 100) : 0;
+  const { benar, salah, seri, accuracyPct } = computeAccuracyStats(history);
 
-  const currentTargetHHMM = activeSlot
-    ? formatSlotHHMM(activeSlot.slotEndMs)
-    : formatSlotHHMM(Math.floor(nowMs / FIVE_MINUTES_MS) * FIVE_MINUTES_MS + FIVE_MINUTES_MS);
+  const currentSlotEndMs = activeSlot
+    ? activeSlot.slotEndMs
+    : Math.floor(nowMs / FIVE_MINUTES_MS) * FIVE_MINUTES_MS + FIVE_MINUTES_MS;
 
-  const next5mTargetHHMM = activeSlot
-    ? formatSlotHHMM(activeSlot.slotEndMs + FIVE_MINUTES_MS)
-    : formatSlotHHMM(Math.floor(nowMs / FIVE_MINUTES_MS) * FIVE_MINUTES_MS + 2 * FIVE_MINUTES_MS);
+  const currentTargetHHMM = formatSlotHHMM(currentSlotEndMs);
+  const next5mTargetHHMM = formatSlotHHMM(currentSlotEndMs + FIVE_MINUTES_MS);
+  const next10mTargetHHMM = formatSlotHHMM(
+    currentSlotEndMs + 2 * FIVE_MINUTES_MS
+  );
+  const remainingMMSS = formatRemainingMMSS(currentSlotEndMs, nowMs);
 
-  const next10mTargetHHMM = activeSlot
-    ? formatSlotHHMM(activeSlot.slotEndMs + 2 * FIVE_MINUTES_MS)
-    : formatSlotHHMM(Math.floor(nowMs / FIVE_MINUTES_MS) * FIVE_MINUTES_MS + 3 * FIVE_MINUTES_MS);
+  // Price difference vs active slot Open
+  const openPrice = activeSlot?.openPrice ?? 0;
+  const hasPriceDelta = openPrice > 0 && livePrice > 0;
+  const priceDiff = hasPriceDelta ? livePrice - openPrice : 0;
+  const pctDiff = hasPriceDelta ? (priceDiff / openPrice) * 100 : 0;
+  const absDiffFormatted = Math.abs(priceDiff).toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+
+  let deltaText = 'Menunggu harga pembukaan...';
+  let deltaClass = 'text-[#8B949E]';
+  if (hasPriceDelta) {
+    if (priceDiff > 0) {
+      deltaText = `+$${absDiffFormatted} (+${pctDiff.toFixed(2)}%) di atas Open`;
+      deltaClass = 'text-[#3FB950]';
+    } else if (priceDiff < 0) {
+      deltaText = `-$${absDiffFormatted} (${pctDiff.toFixed(2)}%) di bawah Open`;
+      deltaClass = 'text-[#F85149]';
+    } else {
+      deltaText = '$0.00 (0.00%) sama dengan Open';
+      deltaClass = 'text-[#8B949E]';
+    }
+  }
+
+  const winProb = activeSlot?.winProbabilityPct ?? 50;
+  const lossProb = activeSlot?.lossProbabilityPct ?? 100 - winProb;
+  const whaleSignal = activeSlot?.whaleTrapSignal ?? 'NONE';
+  const whaleBannerLabel = formatWhaleLabel(whaleSignal);
+  const isWhaleAnomaly = whaleSignal !== 'NONE';
 
   return (
     <section
@@ -129,7 +156,12 @@ export const BitcoinRollerWidget: React.FC<BitcoinRollerWidgetProps> = ({
               );
             }
 
-            const isBenar = item.status === 'BENAR';
+            const badgeStyle =
+              item.status === 'BENAR'
+                ? 'border-[#3FB950]/55 bg-[#3FB950]/12 text-[#3FB950]'
+                : item.status === 'SALAH'
+                ? 'border-[#F85149]/55 bg-[#F85149]/12 text-[#F85149]'
+                : 'border-[#8B949E]/50 bg-[#8B949E]/12 text-[#C9D1D9]';
 
             return (
               <div
@@ -151,11 +183,7 @@ export const BitcoinRollerWidget: React.FC<BitcoinRollerWidgetProps> = ({
 
                 <div className="flex justify-end">
                   <span
-                    className={`inline-flex items-center justify-center rounded-full border px-2.5 py-0.5 text-[10px] font-bold tracking-wide whitespace-nowrap ${
-                      isBenar
-                        ? 'border-[#3FB950]/55 bg-[#3FB950]/12 text-[#3FB950]'
-                        : 'border-[#F85149]/55 bg-[#F85149]/12 text-[#F85149]'
-                    }`}
+                    className={`inline-flex items-center justify-center rounded-full border px-2.5 py-0.5 text-[10px] font-bold tracking-wide whitespace-nowrap ${badgeStyle}`}
                   >
                     {item.status}
                   </span>
@@ -168,36 +196,97 @@ export const BitcoinRollerWidget: React.FC<BitcoinRollerWidgetProps> = ({
 
       {/* 4. ZONA 2 — SEDANG BERJALAN / CURRENT (1 BARIS TENGAH AKTIF) */}
       <div className="mt-3">
-        <div className="px-2.5 pb-1 text-[9.5px] font-semibold tracking-widest text-[#D29922] uppercase">
-          SEDANG BERJALAN / CURRENT
+        <div className="flex items-center justify-between px-2.5 pb-1">
+          <span className="text-[9.5px] font-semibold tracking-widest text-[#D29922] uppercase">
+            SEDANG BERJALAN / CURRENT
+          </span>
+          <span className="font-mono-tabular text-[10px] font-semibold text-[#D29922]">
+            Sisa {remainingMMSS}
+          </span>
         </div>
-        <div className="grid grid-cols-[1.15fr_0.9fr_1.15fr] items-center rounded-2xl border-[1.5px] border-[#D29922] bg-[#1F2630] px-3 py-3 shadow-[0_0_24px_rgba(210,153,34,0.16)] transition-all duration-200">
-          <div className="min-w-0">
-            <div className="font-mono-tabular text-[15px] font-extrabold text-[#F0F6FC]">
-              {currentTargetHHMM}
+
+        <div className="rounded-2xl border-[1.5px] border-[#D29922] bg-[#1F2630] px-3 py-3 shadow-[0_0_24px_rgba(210,153,34,0.16)] transition-all duration-200">
+          <div className="grid grid-cols-[1.1fr_1.05fr_1.05fr] items-center gap-1">
+            <div className="min-w-0">
+              <div className="font-mono-tabular text-[15px] font-extrabold text-[#F0F6FC]">
+                {currentTargetHHMM}
+              </div>
+              <div className="font-mono-tabular text-[10.5px] font-medium text-[#D29922]">
+                (Berjalan • {currentRunningHHMM})
+              </div>
+              <div className="mt-0.5 font-mono-tabular text-[10px] text-[#8B949E] truncate">
+                Open: {activeSlot ? formatUSD(activeSlot.openPrice) : '--'}
+              </div>
             </div>
-            <div className="font-mono-tabular text-[10.5px] font-medium text-[#D29922]">
-              (Berjalan • {currentRunningHHMM})
+
+            <div className="flex flex-col items-center justify-center">
+              <div className="flex flex-col items-center gap-1">
+                <DirectionIndicator
+                  direction={activeSlot?.currentPrediction ?? null}
+                />
+                {activeSlot && (
+                  <span className="inline-flex items-center rounded-md border border-[#30363D] bg-[#0D1117]/85 px-1.5 py-0.5 font-mono-tabular text-[9.5px] font-bold tracking-wide text-[#E6EDF3] whitespace-nowrap">
+                    🔒 {activeSlot.currentPrediction} • Awal{' '}
+                    {activeSlot.initialWinProbPct ?? activeSlot.winProbabilityPct}%
+                  </span>
+                )}
+              </div>
             </div>
-            <div className="mt-0.5 font-mono-tabular text-[10px] text-[#8B949E] truncate">
-              Open: {activeSlot ? formatUSD(activeSlot.openPrice) : '--'}
+
+            <div className="flex justify-end">
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-[#30363D] bg-[#0D1117]/90 px-2.5 py-1 text-[9.5px] font-bold tracking-wide text-[#E6EDF3] whitespace-nowrap">
+                <span
+                  className="h-2 w-2 rounded-full bg-[#3FB950] animate-live-dot shrink-0"
+                  aria-hidden="true"
+                />
+                SEDANG BERJALAN
+              </span>
             </div>
           </div>
 
-          <div className="flex justify-center">
-            <DirectionIndicator
-              direction={activeSlot?.currentPrediction ?? null}
-            />
-          </div>
-
-          <div className="flex justify-end">
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-[#30363D] bg-[#0D1117]/90 px-2.5 py-1 text-[9.5px] font-bold tracking-wide text-[#E6EDF3] whitespace-nowrap">
-              <span
-                className="h-2 w-2 rounded-full bg-[#3FB950] animate-live-dot shrink-0"
-                aria-hidden="true"
-              />
-              SEDANG BERJALAN
+          {/* Perbandingan Harga Live vs Open Slot */}
+          <div className="mt-2 flex items-center justify-between gap-2 rounded-xl bg-[#0D1117]/55 px-2.5 py-1.5 border border-[#30363D]/60">
+            <span className="text-[10px] text-[#8B949E] whitespace-nowrap">
+              Posisi Harga
             </span>
+            <span
+              className={`font-mono-tabular text-[10.5px] font-semibold text-right truncate ${deltaClass}`}
+            >
+              {deltaText}
+            </span>
+          </div>
+
+          {/* Progress Bar Probabilitas Dua Warna */}
+          {activeSlot && (
+            <div className="mt-2.5 pt-1">
+              <div className="flex items-center justify-between text-[10px] font-mono-tabular font-bold">
+                <span className="text-[#3FB950]">
+                  PELUANG BENAR: {winProb}%
+                </span>
+                <span className="text-[#F85149]">SALAH: {lossProb}%</span>
+              </div>
+              <div className="mt-1 flex h-2 w-full overflow-hidden rounded-full bg-[#0D1117] border border-[#30363D]/50">
+                <div
+                  className="bg-[#3FB950] transition-all duration-300"
+                  style={{ width: `${winProb}%` }}
+                />
+                <div
+                  className="bg-[#F85149] transition-all duration-300"
+                  style={{ width: `${lossProb}%` }}
+                />
+              </div>
+            </div>
+          )}
+
+          {/* Indikator Aktivitas Whale dalam Bahasa Sehari-hari */}
+          <div
+            className={`mt-2.5 flex items-center justify-center rounded-xl border px-2.5 py-1.5 text-[10.5px] font-semibold ${
+              isWhaleAnomaly
+                ? 'border-[#F7931A]/45 bg-[#F7931A]/12 text-[#F7931A]'
+                : 'border-[#30363D]/60 bg-[#0D1117]/45 text-[#8B949E]'
+            }`}
+          >
+            {whaleBannerLabel}
           </div>
         </div>
       </div>
@@ -208,18 +297,24 @@ export const BitcoinRollerWidget: React.FC<BitcoinRollerWidgetProps> = ({
           PREDIKSI BERIKUTNYA / FUTURE
         </div>
         <div className="divide-y divide-[#30363D]/50 rounded-2xl border border-[#30363D]/60 bg-[#0D1117]/40">
-          <div className="grid grid-cols-[1.15fr_0.9fr_1.15fr] items-center px-3 py-2.5">
+          <div className="grid grid-cols-[0.85fr_1.45fr_0.9fr] items-center px-3 py-2.5 gap-1">
             <div>
               <div className="font-mono-tabular text-sm font-bold text-[#C9D1D9]">
                 {next5mTargetHHMM}
               </div>
               <div className="text-[10px] text-[#6E7681]">+5 menit</div>
             </div>
-            <div className="flex justify-center">
+            <div className="flex items-center justify-center gap-1 whitespace-nowrap">
               <DirectionIndicator
                 direction={activeSlot?.next5mPrediction ?? null}
                 muted
+                hideRightArrow
               />
+              {activeSlot && (
+                <span className="font-mono-tabular text-[10.5px] font-semibold text-[#C9D1D9]">
+                  • Keyakinan {activeSlot.next5mConfidencePct ?? 50}%
+                </span>
+              )}
             </div>
             <div className="flex justify-end">
               <span className="inline-flex items-center rounded-full border border-[#30363D] bg-[#21262D]/70 px-2.5 py-0.5 text-[10px] font-semibold tracking-wide text-[#8B949E]">
@@ -228,18 +323,24 @@ export const BitcoinRollerWidget: React.FC<BitcoinRollerWidgetProps> = ({
             </div>
           </div>
 
-          <div className="grid grid-cols-[1.15fr_0.9fr_1.15fr] items-center px-3 py-2.5">
+          <div className="grid grid-cols-[0.85fr_1.45fr_0.9fr] items-center px-3 py-2.5 gap-1">
             <div>
               <div className="font-mono-tabular text-sm font-bold text-[#C9D1D9]">
                 {next10mTargetHHMM}
               </div>
               <div className="text-[10px] text-[#6E7681]">+10 menit</div>
             </div>
-            <div className="flex justify-center">
+            <div className="flex items-center justify-center gap-1 whitespace-nowrap">
               <DirectionIndicator
                 direction={activeSlot?.next10mPrediction ?? null}
                 muted
+                hideRightArrow
               />
+              {activeSlot && (
+                <span className="font-mono-tabular text-[10.5px] font-semibold text-[#C9D1D9]">
+                  • Keyakinan {activeSlot.next10mConfidencePct ?? 50}%
+                </span>
+              )}
             </div>
             <div className="flex justify-end">
               <span className="inline-flex items-center rounded-full border border-[#30363D] bg-[#21262D]/70 px-2.5 py-0.5 text-[10px] font-semibold tracking-wide text-[#8B949E]">
@@ -264,8 +365,16 @@ export const BitcoinRollerWidget: React.FC<BitcoinRollerWidgetProps> = ({
           <div className="font-mono-tabular text-sm font-extrabold text-white">
             AKURASI: {accuracyPct}%
           </div>
-          <div className="font-mono-tabular text-[10.5px] font-medium text-[#8B949E]">
-            (BENAR: {totalBenar} | SALAH: {totalSalah})
+          <div className="mt-0.5 inline-flex items-center gap-1.5 rounded-lg border border-[#30363D]/80 bg-[#0D1117]/70 px-2 py-0.5 font-mono-tabular text-[10.5px] font-semibold text-[#C9D1D9]">
+            <span className="text-[#3FB950]">B: {benar}</span>
+            <span className="text-[#484F58]">|</span>
+            <span className="text-[#F85149]">S: {salah}</span>
+            {seri > 0 && (
+              <>
+                <span className="text-[#484F58]">|</span>
+                <span className="text-[#8B949E]">Seri: {seri}</span>
+              </>
+            )}
           </div>
         </div>
       </footer>

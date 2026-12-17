@@ -1,6 +1,12 @@
 import React, { useMemo, useState } from 'react';
 import { Trash2, X } from 'lucide-react';
-import { formatIndonesianDateUpper, formatSlotHHMM, formatUSD } from '../engine/rollerState';
+import {
+  computeAccuracyStats,
+  formatIndonesianDateUpper,
+  formatSlotHHMM,
+  formatUSD,
+  formatWhaleLabel,
+} from '../engine/rollerState';
 import type { HistorySlotEntry } from '../types/roller';
 import { DirectionIndicator } from './DirectionIndicator';
 
@@ -42,10 +48,8 @@ export const HistoryRecapModal: React.FC<HistoryRecapModalProps> = ({
 
   if (!isOpen) return null;
 
-  const total = filteredHistory.length;
-  const benarCount = filteredHistory.filter((h) => h.status === 'BENAR').length;
-  const salahCount = total - benarCount;
-  const accuracy = total > 0 ? ((benarCount / total) * 100).toFixed(1) : '0.0';
+  const { total, benar, salah, seri, accuracyFormatted } =
+    computeAccuracyStats(filteredHistory);
 
   const handleConfirmReset = () => {
     onResetHistory();
@@ -67,10 +71,10 @@ export const HistoryRecapModal: React.FC<HistoryRecapModalProps> = ({
               id="recap-modal-title"
               className="text-base font-extrabold tracking-wide text-[#F0F6FC] uppercase"
             >
-              RIWAYAT & REKAPITULASI
+              RIWAYAT &amp; REKAPITULASI
             </h2>
             <p className="mt-0.5 text-xs text-[#8B949E]">
-              Log evaluasi prediksi kelipatan 5 menit UQCPE-5m
+              Log evaluasi prediksi kelipatan 5 menit UQCPE-5m (Non-Repainting)
             </p>
           </div>
           <button
@@ -94,13 +98,18 @@ export const HistoryRecapModal: React.FC<HistoryRecapModalProps> = ({
               <div className="mt-1 font-mono-tabular text-xl font-extrabold text-white">
                 {total}
               </div>
+              {seri > 0 && (
+                <div className="mt-0.5 font-mono-tabular text-[10px] text-[#8B949E]">
+                  Seri (Doji): {seri}
+                </div>
+              )}
             </div>
             <div className="rounded-2xl border border-[#3FB950]/40 bg-[#3FB950]/10 p-3">
               <div className="text-[11px] font-medium text-[#3FB950]">
                 BENAR
               </div>
               <div className="mt-1 font-mono-tabular text-xl font-extrabold text-[#3FB950]">
-                {benarCount}
+                {benar}
               </div>
             </div>
             <div className="rounded-2xl border border-[#F85149]/40 bg-[#F85149]/10 p-3">
@@ -108,7 +117,7 @@ export const HistoryRecapModal: React.FC<HistoryRecapModalProps> = ({
                 SALAH
               </div>
               <div className="mt-1 font-mono-tabular text-xl font-extrabold text-[#F85149]">
-                {salahCount}
+                {salah}
               </div>
             </div>
             <div className="rounded-2xl border border-[#D29922]/40 bg-[#D29922]/10 p-3">
@@ -116,7 +125,7 @@ export const HistoryRecapModal: React.FC<HistoryRecapModalProps> = ({
                 Akurasi
               </div>
               <div className="mt-1 font-mono-tabular text-xl font-extrabold text-white">
-                {accuracy}%
+                {accuracyFormatted}%
               </div>
             </div>
           </div>
@@ -164,7 +173,7 @@ export const HistoryRecapModal: React.FC<HistoryRecapModalProps> = ({
                   <th className="px-3.5 py-2.5">Slot Jam</th>
                   <th className="px-3.5 py-2.5 text-right">Harga Open</th>
                   <th className="px-3.5 py-2.5 text-right">Harga Close</th>
-                  <th className="px-3.5 py-2.5 text-center">Prediksi Akhir</th>
+                  <th className="px-3.5 py-2.5 text-center">Prediksi &amp; Pola Whale</th>
                   <th className="px-3.5 py-2.5 text-right">Status</th>
                 </tr>
               </thead>
@@ -180,7 +189,16 @@ export const HistoryRecapModal: React.FC<HistoryRecapModalProps> = ({
                   </tr>
                 ) : (
                   filteredHistory.map((item) => {
-                    const isBenar = item.status === 'BENAR';
+                    const badgeStyle =
+                      item.status === 'BENAR'
+                        ? 'border-[#3FB950]/55 bg-[#3FB950]/12 text-[#3FB950]'
+                        : item.status === 'SALAH'
+                        ? 'border-[#F85149]/55 bg-[#F85149]/12 text-[#F85149]'
+                        : 'border-[#8B949E]/50 bg-[#8B949E]/12 text-[#C9D1D9]';
+
+                    const hasWhaleAnomaly =
+                      item.whaleTrapSignal && item.whaleTrapSignal !== 'NONE';
+
                     return (
                       <tr
                         key={item.slotEndMs}
@@ -201,19 +219,20 @@ export const HistoryRecapModal: React.FC<HistoryRecapModalProps> = ({
                           {formatUSD(item.closePrice)}
                         </td>
                         <td className="px-3.5 py-2.5 text-center">
-                          <div className="inline-flex justify-center">
+                          <div className="inline-flex flex-col items-center gap-1">
                             <DirectionIndicator
                               direction={item.predictedDirection}
                             />
+                            {hasWhaleAnomaly && (
+                              <span className="text-[10px] font-medium text-[#F7931A] whitespace-nowrap">
+                                {formatWhaleLabel(item.whaleTrapSignal)}
+                              </span>
+                            )}
                           </div>
                         </td>
                         <td className="px-3.5 py-2.5 text-right whitespace-nowrap">
                           <span
-                            className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[10px] font-bold ${
-                              isBenar
-                                ? 'border-[#3FB950]/55 bg-[#3FB950]/12 text-[#3FB950]'
-                                : 'border-[#F85149]/55 bg-[#F85149]/12 text-[#F85149]'
-                            }`}
+                            className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[10px] font-bold ${badgeStyle}`}
                           >
                             {item.status}
                           </span>
@@ -242,7 +261,7 @@ export const HistoryRecapModal: React.FC<HistoryRecapModalProps> = ({
           ) : (
             <div className="flex items-center gap-2">
               <span className="text-xs font-medium text-[#F85149]">
-                Hapus semua skor & riwayat?
+                Hapus semua skor &amp; riwayat?
               </span>
               <button
                 type="button"

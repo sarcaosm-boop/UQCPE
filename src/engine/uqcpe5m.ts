@@ -1,376 +1,518 @@
-import type { Candle1m, Direction, PredictionResult } from '../types/roller';
+import type {
+  ArahPrediksi,
+  Candle1m,
+  UqcpePhysicsParams,
+  WhaleTrapSignal,
+} from '../types/roller';
 
-// Konstanta Model UQCPE-5m (Split-Step Fourier Gross-Pitaevskii-Bohmian)
-export const N_INTERVALS = 288.0; // 1 hari = 288 × 5 menit
-export const K0_5M = 1.85 * N_INTERVALS; // 532.8
-export const M_NET = 2.65;
-export const G_REF = -0.005;
-export const U_MAX = 0.15;
-export const N_GRID = 256;
-export const DU = (2 * U_MAX) / N_GRID;
+const N_INTERVALS = 288.0; // 1 hari = 288 x 5 menit
+const K0_5M = 1.85 * N_INTERVALS;
+const M_NET = 2.65;
+const G_REF = -0.005;
+const U_MAX = 0.15;
+const N_GRID = 128;
 
-const HORIZON_STEPS = 8;
+export interface HasilKunciPraSlot {
+  currentSlot: ArahPrediksi;
+  next5mSlot: ArahPrediksi;
+  next10mSlot: ArahPrediksi;
+  initialWinProbPct: number;
+  next5mConfidencePct: number;
+  next10mConfidencePct: number;
+  whaleTrapSignal: WhaleTrapSignal;
+  physics: UqcpePhysicsParams;
+}
 
-// Precompute grid u and wavevector k for N_GRID = 256
-const GRID_U = new Float64Array(N_GRID);
-const GRID_K = new Float64Array(N_GRID);
-
-(() => {
-  const lengthL = 2 * U_MAX;
-  const dk = (2 * Math.PI) / lengthL;
-  for (let i = 0; i < N_GRID; i++) {
-    GRID_U[i] = -U_MAX + i * DU;
-    const freqIdx = i <= N_GRID / 2 ? i : i - N_GRID;
-    GRID_K[i] = freqIdx * dk;
-  }
-})();
+export interface HasilProbabilitasBerjalan {
+  winProbabilityPct: number;
+  lossProbabilityPct: number;
+  expectedMoveBps: number;
+  physics: UqcpePhysicsParams;
+}
 
 function clamp(val: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, val));
+  return Math.max(min, Math.min(max, val));
 }
 
-function mean(arr: number[]): number {
-  if (arr.length === 0) return 0;
-  let sum = 0;
-  for (let i = 0; i < arr.length; i++) sum += arr[i];
-  return sum / arr.length;
-}
-
-function computeEMA(values: number[], period: number): number {
+function computeEma(values: number[], period: number): number {
   if (values.length === 0) return 0;
-  const seedCount = Math.min(period, values.length);
-  let ema = 0;
-  for (let i = 0; i < seedCount; i++) ema += values[i];
-  ema /= seedCount;
-
-  const k = 2 / (period + 1);
-  for (let i = seedCount; i < values.length; i++) {
-    ema = values[i] * k + ema * (1 - k);
+  const alpha = 2.0 / (period + 1.0);
+  let ema = values[0];
+  for (let i = 1; i < values.length; i++) {
+    ema = alpha * values[i] + (1.0 - alpha) * ema;
   }
   return ema;
 }
 
 /**
- * Pure Radix-2 Cooley-Tukey Complex FFT / IFFT in-place on Float64Array
+ * Ekstraksi parameter fisika pasar & pola perilaku Whale dari candle yang SUDAH TERTUTUP.
  */
-export function fftRadix2(re: Float64Array, im: Float64Array, inverse: boolean): void {
-  const n = re.length;
-  // Bit-reversal permutation
-  let j = 0;
-  for (let i = 0; i < n; i++) {
-    if (i < j) {
-      const tr = re[i];
-      const ti = im[i];
-      re[i] = re[j];
-      im[i] = im[j];
-      re[j] = tr;
-      im[j] = ti;
-    }
-    let m = n >> 1;
-    while (m >= 1 && j >= m) {
-      j -= m;
-      m >>= 1;
-    }
-    j += m;
-  }
-
-  // Butterfly stages
-  const sign = inverse ? 1 : -1;
-  for (let len = 2; len <= n; len <<= 1) {
-    const halfLen = len >> 1;
-    const ang = (sign * 2 * Math.PI) / len;
-    const wLenRe = Math.cos(ang);
-    const wLenIm = Math.sin(ang);
-
-    for (let i = 0; i < n; i += len) {
-      let wRe = 1.0;
-      let wIm = 0.0;
-      for (let k = 0; k < halfLen; k++) {
-        const idx1 = i + k;
-        const idx2 = idx1 + halfLen;
-
-        const uRe = re[idx1];
-        const uIm = im[idx1];
-
-        const vRe = re[idx2] * wRe - im[idx2] * wIm;
-        const vIm = re[idx2] * wIm + im[idx2] * wRe;
-
-        re[idx1] = uRe + vRe;
-        im[idx1] = uIm + vIm;
-        re[idx2] = uRe - vRe;
-        im[idx2] = uIm - vIm;
-
-        const nextWRe = wRe * wLenRe - wIm * wLenIm;
-        wIm = wRe * wLenIm + wIm * wLenRe;
-        wRe = nextWRe;
-      }
-    }
-  }
-
-  if (inverse) {
-    const invN = 1.0 / n;
-    for (let i = 0; i < n; i++) {
-      re[i] *= invN;
-      im[i] *= invN;
-    }
-  }
-}
-
-/**
- * Mesin Rumus Prediksi Mandiri: UQCPE-5m
- * Split-Step Fourier Solver 1-dimensi untuk persamaan gelombang non-linear
- * Gross-Pitaevskii-Bohmian + Koreksi Konveksitas Itô (3 Horizon).
- */
-export function hitungPrediksi(
-  dataCandle: Candle1m[],
-  waktuSekarangMs: number,
-  openSlotBerjalan: number
-): PredictionResult {
-  if (!dataCandle || dataCandle.length === 0) {
-    const fallbackPrice = openSlotBerjalan > 0 ? openSlotBerjalan : 96000;
+function ekstrakParameterPasarDanWhale(closedCandles: Candle1m[]): {
+  hbar5m: number;
+  vDrift: number;
+  tiltTotal: number;
+  whaleTrapSignal: WhaleTrapSignal;
+  whaleScore: number;
+} {
+  const recent = closedCandles.slice(-60);
+  if (recent.length === 0) {
     return {
-      currentSlot: 'UP',
-      next5mSlot: 'UP',
-      next10mSlot: 'UP',
-      P_pred_current: fallbackPrice,
-      P_pred_next5m: fallbackPrice,
-      P_pred_next10m: fallbackPrice,
-      hargaSekarang: fallbackPrice,
-      openSlotBerjalan: fallbackPrice,
-      physics: {
-        hbar_5m: 0.0002,
-        v_drift: 0,
-        tilt_total: 0,
-        expectedMoveBps: 0,
-        std_1m: 0.0005,
-        avgRangeRatio: 0.001,
-        relVol: 1,
-        ofiProxy5m: 0,
-        ema9: fallbackPrice,
-        ema21: fallbackPrice,
-        vwap30: fallbackPrice,
-        fraksiSisaSlot: 1.0,
-      },
+      hbar5m: 0.00025,
+      vDrift: 0,
+      tiltTotal: 0,
+      whaleTrapSignal: 'NONE',
+      whaleScore: 0,
     };
   }
 
-  const hargaSekarang = dataCandle[dataCandle.length - 1].close;
-  const effectiveOpen = openSlotBerjalan > 0 ? openSlotBerjalan : dataCandle[dataCandle.length - 1].open;
+  const last = recent[recent.length - 1];
+  const hargaSekarang = last.close;
 
-  // 1. Ekstraksi Parameter Fisika dari Candle 1-Menit
-  // a) Standar deviasi log-return 1-menit (std_1m)
-  const logReturns: number[] = [];
-  for (let i = 1; i < dataCandle.length; i++) {
-    const prev = dataCandle[i - 1].close;
-    const curr = dataCandle[i].close;
-    if (prev > 0 && curr > 0) {
-      logReturns.push(Math.log(curr / prev));
-    }
+  // 1. Volatilitas & Konstanta Planck Pasar (hbar_5m)
+  const logRets: number[] = [];
+  const trueRanges: number[] = [];
+  for (let i = 1; i < recent.length; i++) {
+    const prevC = Math.max(recent[i - 1].close, 1e-8);
+    logRets.push(Math.log(recent[i].close / prevC));
+    const tr = Math.max(
+      recent[i].high - recent[i].low,
+      Math.abs(recent[i].high - prevC),
+      Math.abs(recent[i].low - prevC)
+    );
+    trueRanges.push(tr);
   }
-  const muR = mean(logReturns);
-  let varR = 0;
-  for (let i = 0; i < logReturns.length; i++) {
-    const diff = logReturns[i] - muR;
-    varR += diff * diff;
-  }
-  const std_1m = logReturns.length > 0 ? Math.max(Math.sqrt(varR / logReturns.length), 1e-6) : 1e-4;
 
-  // b) Rata-rata rasio rentang (high - low) / close dari 10 lilin terakhir
-  const last10 = dataCandle.slice(-10);
-  const avgRangeRatio = mean(
-    last10.map((c) => (c.high - c.low) / Math.max(c.close, 1e-8))
+  const meanRet =
+    logRets.reduce((a, b) => a + b, 0) / Math.max(logRets.length, 1);
+  const varRet =
+    logRets.reduce((acc, r) => acc + (r - meanRet) ** 2, 0) /
+    Math.max(logRets.length, 1);
+  const std1m = Math.max(Math.sqrt(varRet), 1e-5);
+  const atr14 =
+    trueRanges.slice(-14).reduce((a, b) => a + b, 0) /
+    Math.max(Math.min(trueRanges.length, 14), 1);
+
+  const last20 = recent.slice(-20);
+  const avgVol20 = Math.max(
+    last20.reduce((s, c) => s + c.volume, 0) / Math.max(last20.length, 1),
+    1e-8
   );
+  const last5 = recent.slice(-5);
+  const relVol5 = clamp(
+    last5.reduce((s, c) => s + c.volume, 0) /
+      Math.max(last5.length, 1) /
+      avgVol20,
+    0.3,
+    4.0
+  );
+  const avgRangeRatio =
+    recent
+      .slice(-10)
+      .reduce((s, c) => s + (c.high - c.low) / Math.max(c.close, 1e-8), 0) /
+    Math.max(Math.min(recent.length, 10), 1);
 
-  // c) Volume rata-rata 20 lilin terakhir & volume relatif 5 lilin terakhir
-  const last20 = dataCandle.slice(-20);
-  const avgVol20 = Math.max(mean(last20.map((c) => c.volume)), 1e-8);
-  const last5 = dataCandle.slice(-5);
-  const meanVol5 = mean(last5.map((c) => c.volume));
-  const relVol = clamp(meanVol5 / avgVol20, 0.3, 4.0);
-
-  // Konstanta Planck Pasar 5m
-  const hbar_5m = clamp(
-    std_1m * Math.sqrt(5) * (avgRangeRatio / relVol),
-    0.0002,
+  const hbar5m = clamp(
+    std1m * Math.sqrt(5.0) * (avgRangeRatio / relVol5),
+    0.00025,
     0.005
   );
 
-  // d) Kecepatan Drift Kinetik (v_drift)
-  const ofiProxy5m = mean(
-    last5.map(
-      (c) => ((c.close - c.open) / (c.high - c.low + 1e-8)) * (c.volume / avgVol20)
-    )
+  // 2. Deteksi Kebiasaan Whale: Liquidity Sweep + Wick Rejection (3 lilin terakhir)
+  const priorSwingWindow = recent.slice(-23, -3);
+  const swingHigh20 =
+    priorSwingWindow.length > 0
+      ? Math.max(...priorSwingWindow.map((c) => c.high))
+      : Math.max(...last20.map((c) => c.high));
+  const swingLow20 =
+    priorSwingWindow.length > 0
+      ? Math.min(...priorSwingWindow.map((c) => c.low))
+      : Math.min(...last20.map((c) => c.low));
+
+  const last3 = recent.slice(-3);
+  let sweepScore = 0;
+  let absorptionPenalty = 0;
+
+  for (const c of last3) {
+    const range = Math.max(c.high - c.low, 1e-8);
+    const body = Math.abs(c.close - c.open);
+    const upperWick = c.high - Math.max(c.open, c.close);
+    const lowerWick = Math.min(c.open, c.close) - c.low;
+    const volRatio = c.volume / avgVol20;
+
+    // Bull Trap: Whale menyapu puncak lokal (Stop-Hunt High) lalu menolak turun dengan sumbu atas panjang
+    if (c.high > swingHigh20 && upperWick / range > 0.5 && volRatio > 1.35) {
+      sweepScore -= (upperWick / range) * Math.min(volRatio, 3.0) * 0.45;
+    }
+    // Bear Trap (Wyckoff Spring): Whale menyapu lembah lokal lalu menyerap jual dengan sumbu bawah panjang
+    if (c.low < swingLow20 && lowerWick / range > 0.5 && volRatio > 1.35) {
+      sweepScore += (lowerWick / range) * Math.min(volRatio, 3.0) * 0.45;
+    }
+
+    // Effort vs Result: Volume besar (>1.8x) tapi badan lilin kecil (<0.35 ATR) -> Absorpsi tersembunyi
+    if (volRatio > 1.8 && body < 0.35 * Math.max(atr14, 1e-8)) {
+      const dir = c.close >= c.open ? 1 : -1;
+      absorptionPenalty -= dir * 0.18 * Math.min(volRatio / 2.0, 1.5);
+    }
+  }
+
+  // 3. Struktur Multi-Candle (Pergeseran Titik Tengah HL2 & Tekanan Close 5 Lilin)
+  const hl2Start = (last5[0].high + last5[0].low) / 2.0;
+  const hl2End = (last.high + last.low) / 2.0;
+  const structureShift = Math.log(
+    Math.max(hl2End, 1e-8) / Math.max(hl2Start, 1e-8)
   );
-  const closes = dataCandle.map((c) => c.close);
-  const ema9 = computeEMA(closes, 9);
-  const ema21 = computeEMA(closes, 21);
-  const emaRatio = ema21 > 0 ? ema9 / ema21 : 1.0;
-  const v_drift = clamp(
-    0.18 * ofiProxy5m + 0.12 * Math.log(Math.max(emaRatio, 1e-8)),
+
+  // Net Buying Pressure yang sudah dibersihkan dari ekor jebakan (wick-adjusted)
+  const cleanOfi5m =
+    last5.reduce((acc, c) => {
+      const range = Math.max(c.high - c.low, 1e-8);
+      const bodyRatio = (c.close - c.open) / range;
+      const upperWickRatio = (c.high - Math.max(c.open, c.close)) / range;
+      const lowerWickRatio = (Math.min(c.open, c.close) - c.low) / range;
+      const wickNet = lowerWickRatio - upperWickRatio; // Sumbu bawah dukung naik, sumbu atas tekan turun
+      const volWeight = Math.min(c.volume / avgVol20, 2.5);
+      return acc + (0.65 * bodyRatio + 0.35 * wickNet) * volWeight;
+    }, 0) / Math.max(last5.length, 1);
+
+  const closes = recent.map((c) => c.close);
+  const ema9 = computeEma(closes, 9);
+  const ema21 = computeEma(closes, 21);
+
+  // Gabungan drift: mengurangi bobot momentum sesaat dan memprioritaskan struktur + anti-whale-trap
+  const vDrift = clamp(
+    0.14 * cleanOfi5m +
+      0.06 * Math.log(Math.max(ema9, 1e-8) / Math.max(ema21, 1e-8)) +
+      14.0 * structureShift +
+      0.24 * sweepScore +
+      absorptionPenalty,
     -0.45,
     0.45
   );
 
-  // e) Kemiringan Potensial (tilt_total) menggunakan VWAP_30
-  const last30 = dataCandle.slice(-30);
-  let pvSum = 0;
-  let volSum = 0;
-  for (let i = 0; i < last30.length; i++) {
-    const c = last30[i];
-    const tp = (c.high + c.low + c.close) / 3;
-    pvSum += tp * c.volume;
-    volSum += c.volume;
-  }
-  const vwap30 = volSum > 0 ? pvSum / volSum : hargaSekarang;
-  const tilt_total = clamp(
-    0.35 * Math.log(Math.max(hargaSekarang, 1e-8) / Math.max(vwap30, 1e-8)),
+  // 4. Kemiringan Potensial Pemulih (VWAP 30m yang diredam saat terjadi sweep)
+  const last30 = recent.slice(-30);
+  const totalVol30 = Math.max(
+    last30.reduce((s, c) => s + c.volume, 0),
+    1e-8
+  );
+  const vwap30 =
+    last30.reduce(
+      (s, c) => s + ((c.high + c.low + c.close) / 3.0) * c.volume,
+      0
+    ) / totalVol30;
+  const tiltTotal = clamp(
+    0.18 * Math.log(hargaSekarang / Math.max(vwap30, 1e-8)),
     -0.15,
     0.15
   );
 
-  // 2. Potensial Efektif V_eff(u) & Inisialisasi Eigenstate Dasar Harmonik Stasioner
+  let whaleTrapSignal: WhaleTrapSignal = 'NONE';
+  if (sweepScore <= -0.25) whaleTrapSignal = 'BULL_TRAP_SHORT';
+  else if (sweepScore >= 0.25) whaleTrapSignal = 'BEAR_TRAP_LONG';
+  else if (Math.abs(absorptionPenalty) >= 0.12) whaleTrapSignal = 'ABSORPTION';
+
+  return {
+    hbar5m,
+    vDrift,
+    tiltTotal,
+    whaleTrapSignal,
+    whaleScore: sweepScore + absorptionPenalty,
+  };
+}
+
+export function fftRadix2(
+  re: Float64Array,
+  im: Float64Array,
+  invert: boolean
+): void {
+  const n = re.length;
+  let j = 0;
+  for (let i = 1; i < n; i++) {
+    let bit = n >> 1;
+    while ((j & bit) !== 0) {
+      j ^= bit;
+      bit >>= 1;
+    }
+    j ^= bit;
+    if (i < j) {
+      const tr = re[i];
+      re[i] = re[j];
+      re[j] = tr;
+      const ti = im[i];
+      im[i] = im[j];
+      im[j] = ti;
+    }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const ang = ((2.0 * Math.PI) / len) * (invert ? 1.0 : -1.0);
+    const wlenRe = Math.cos(ang);
+    const wlenIm = Math.sin(ang);
+    for (let i = 0; i < n; i += len) {
+      let wRe = 1.0;
+      let wIm = 0.0;
+      for (let k = 0; k < len / 2; k++) {
+        const uRe = re[i + k];
+        const uIm = im[i + k];
+        const vRe = re[i + k + len / 2] * wRe - im[i + k + len / 2] * wIm;
+        const vIm = re[i + k + len / 2] * wIm + im[i + k + len / 2] * wRe;
+        re[i + k] = uRe + vRe;
+        im[i + k] = uIm + vIm;
+        re[i + k + len / 2] = uRe - vRe;
+        im[i + k + len / 2] = uIm - vIm;
+        const nextWRe = wRe * wlenRe - wIm * wlenIm;
+        wIm = wRe * wlenIm + wIm * wlenRe;
+        wRe = nextWRe;
+      }
+    }
+  }
+  if (invert) {
+    for (let i = 0; i < n; i++) {
+      re[i] /= n;
+      im[i] /= n;
+    }
+  }
+}
+
+function jalankanSolverGelombang(
+  hbar5m: number,
+  vDrift: number,
+  tiltTotal: number,
+  horizonFractions: number[]
+): Array<{ phi: number; uGrid: Float64Array; rho: Float64Array; du: number }> {
+  const du = (2.0 * U_MAX) / N_GRID;
+  const uGrid = new Float64Array(N_GRID);
+  const kFreq = new Float64Array(N_GRID);
   const vEff = new Float64Array(N_GRID);
-  const psiRe = new Float64Array(N_GRID);
-  const psiIm = new Float64Array(N_GRID);
+
+  for (let i = 0; i < N_GRID; i++) {
+    const u = -U_MAX + i * du;
+    uGrid[i] = u;
+    const k = i < N_GRID / 2 ? i : i - N_GRID;
+    kFreq[i] = (2.0 * Math.PI * k) / (N_GRID * du);
+    vEff[i] = 0.5 * K0_5M * u * u + tiltTotal * u;
+  }
 
   const omega0 = Math.sqrt(K0_5M / M_NET);
-  const sigmaU = Math.sqrt(hbar_5m / (2 * M_NET * omega0));
-  const denom = 4 * sigmaU * sigmaU;
+  const sigmaU = Math.sqrt(hbar5m / (2.0 * M_NET * omega0));
 
-  let probIntegral = 0;
+  const psiRe = new Float64Array(N_GRID);
+  const psiIm = new Float64Array(N_GRID);
+  let normSq = 0;
   for (let i = 0; i < N_GRID; i++) {
-    const u = GRID_U[i];
-    vEff[i] = 0.5 * K0_5M * u * u + tilt_total * u;
-    const amp = Math.exp(-(u * u) / denom);
-    psiRe[i] = amp;
-    psiIm[i] = 0;
-    probIntegral += amp * amp * DU;
+    const val = Math.exp(-(uGrid[i] * uGrid[i]) / (4.0 * sigmaU * sigmaU));
+    psiRe[i] = val;
+    normSq += val * val * du;
   }
+  const norm = Math.sqrt(Math.max(normSq, 1e-18));
+  for (let i = 0; i < N_GRID; i++) psiRe[i] /= norm;
 
-  const normFactor = 1.0 / Math.sqrt(Math.max(probIntegral, 1e-16));
-  for (let i = 0; i < N_GRID; i++) {
-    psiRe[i] *= normFactor;
-  }
+  const outputs: Array<{
+    phi: number;
+    uGrid: Float64Array;
+    rho: Float64Array;
+    du: number;
+  }> = [];
+  let prevPhi = 1.0;
 
-  // 3. Evolusi Split-Step Fourier Berurutan untuk 3 Horizon + Koreksi Konveksitas Itô
-  const evolveAndMeasure = (horizonFraction: number): number => {
-    const dt = ((1.0 / N_INTERVALS) * horizonFraction) / HORIZON_STEPS;
-    const halfDt = dt * 0.5;
+  for (const frac of horizonFractions) {
+    const steps = 6;
+    const dt = ((1.0 / N_INTERVALS) * Math.max(frac, 0.05)) / steps;
+    const kinRe = new Float64Array(N_GRID);
+    const kinIm = new Float64Array(N_GRID);
 
-    for (let step = 0; step < HORIZON_STEPS; step++) {
-      // Half-step potential 1
+    for (let j = 0; j < N_GRID; j++) {
+      const phase =
+        -((hbar5m * kFreq[j] * kFreq[j]) / (2.0 * M_NET) + vDrift * kFreq[j]) *
+        dt;
+      kinRe[j] = Math.cos(phase);
+      kinIm[j] = Math.sin(phase);
+    }
+
+    for (let s = 0; s < steps; s++) {
       for (let i = 0; i < N_GRID; i++) {
-        const re = psiRe[i];
-        const im = psiIm[i];
-        const prob = re * re + im * im;
-        const phase = -((vEff[i] + G_REF * prob) / hbar_5m) * halfDt;
-        const c = Math.cos(phase);
-        const s = Math.sin(phase);
-        psiRe[i] = re * c - im * s;
-        psiIm[i] = re * s + im * c;
+        const rho = psiRe[i] * psiRe[i] + psiIm[i] * psiIm[i];
+        const ang = -((vEff[i] + G_REF * rho) / hbar5m) * (dt / 2.0);
+        const c = Math.cos(ang);
+        const sn = Math.sin(ang);
+        const r = psiRe[i] * c - psiIm[i] * sn;
+        const im = psiRe[i] * sn + psiIm[i] * c;
+        psiRe[i] = r;
+        psiIm[i] = im;
       }
 
-      // Full-step kinetic & advection in Fourier space
       fftRadix2(psiRe, psiIm, false);
-      for (let m = 0; m < N_GRID; m++) {
-        const k = GRID_K[m];
-        const kineticDisp = (hbar_5m * k * k) / (2 * M_NET) + v_drift * k;
-        const phaseK = -kineticDisp * dt;
-        const c = Math.cos(phaseK);
-        const s = Math.sin(phaseK);
-        const re = psiRe[m];
-        const im = psiIm[m];
-        psiRe[m] = re * c - im * s;
-        psiIm[m] = re * s + im * c;
+      for (let j = 0; j < N_GRID; j++) {
+        const r = psiRe[j] * kinRe[j] - psiIm[j] * kinIm[j];
+        const im = psiRe[j] * kinIm[j] + psiIm[j] * kinRe[j];
+        psiRe[j] = r;
+        psiIm[j] = im;
       }
       fftRadix2(psiRe, psiIm, true);
 
-      // Half-step potential 2
       for (let i = 0; i < N_GRID; i++) {
-        const re = psiRe[i];
-        const im = psiIm[i];
-        const prob = re * re + im * im;
-        const phase = -((vEff[i] + G_REF * prob) / hbar_5m) * halfDt;
-        const c = Math.cos(phase);
-        const s = Math.sin(phase);
-        psiRe[i] = re * c - im * s;
-        psiIm[i] = re * s + im * c;
+        const rho = psiRe[i] * psiRe[i] + psiIm[i] * psiIm[i];
+        const ang = -((vEff[i] + G_REF * rho) / hbar5m) * (dt / 2.0);
+        const c = Math.cos(ang);
+        const sn = Math.sin(ang);
+        const r = psiRe[i] * c - psiIm[i] * sn;
+        const im = psiRe[i] * sn + psiIm[i] * c;
+        psiRe[i] = r;
+        psiIm[i] = im;
       }
     }
 
-    // Normalisasi densitas rho = |psi|^2
-    const rho = new Float64Array(N_GRID);
-    let totalIntegral = 0;
+    const rhoArr = new Float64Array(N_GRID);
+    let sumRho = 0;
     for (let i = 0; i < N_GRID; i++) {
-      const p = psiRe[i] * psiRe[i] + psiIm[i] * psiIm[i];
-      rho[i] = p;
-      totalIntegral += p * DU;
+      rhoArr[i] = psiRe[i] * psiRe[i] + psiIm[i] * psiIm[i];
+      sumRho += rhoArr[i] * du;
     }
-
-    const invIntegral = 1.0 / Math.max(totalIntegral, 1e-16);
-    const invSqrtIntegral = Math.sqrt(invIntegral);
     let meanU = 0;
     for (let i = 0; i < N_GRID; i++) {
-      psiRe[i] *= invSqrtIntegral;
-      psiIm[i] *= invSqrtIntegral;
-      rho[i] *= invIntegral;
-      meanU += GRID_U[i] * rho[i] * DU;
+      rhoArr[i] /= Math.max(sumRho, 1e-18);
+      meanU += uGrid[i] * rhoArr[i] * du;
     }
-
     let varU = 0;
     for (let i = 0; i < N_GRID; i++) {
-      const duDiff = GRID_U[i] - meanU;
-      varU += duDiff * duDiff * rho[i] * DU;
+      varU += (uGrid[i] - meanU) ** 2 * rhoArr[i] * du;
+    }
+    let kumulatifPhi = 0;
+    for (let i = 0; i < N_GRID; i++) {
+      kumulatifPhi += Math.exp(uGrid[i] - 0.5 * varU) * rhoArr[i] * du;
     }
 
-    // Pengali ekspektasi terkoreksi konveksitas Itô
-    let phiKumulatif = 0;
+    outputs.push({
+      phi: kumulatifPhi / prevPhi,
+      uGrid,
+      rho: rhoArr,
+      du,
+    });
+    prevPhi = kumulatifPhi;
+  }
+
+  return outputs;
+}
+
+/**
+ * 1. DIJALANKAN SEBELUM WAKTU PREDIKSI BERJALAN:
+ * Mengunci arah UP/DOWN untuk slot baru berdasarkan candle yang sudah tertutup sebelum slot dimulai.
+ */
+export function kunciPrediksiSebelumSlot(
+  candlesSebelumSlot: Candle1m[],
+  openSlotBaru: number
+): HasilKunciPraSlot {
+  const { hbar5m, vDrift, tiltTotal, whaleTrapSignal } =
+    ekstrakParameterPasarDanWhale(candlesSebelumSlot);
+
+  const hargaRef =
+    candlesSebelumSlot[candlesSebelumSlot.length - 1]?.close ?? openSlotBaru;
+  const res = jalankanSolverGelombang(
+    hbar5m,
+    vDrift,
+    tiltTotal,
+    [1.0, 1.0, 1.0]
+  );
+
+  const pPredCurrent = hargaRef * res[0].phi;
+  const pPredNext5m = pPredCurrent * res[1].phi;
+  const pPredNext10m = pPredNext5m * res[2].phi;
+
+  const currentSlot: ArahPrediksi =
+    pPredCurrent >= openSlotBaru ? 'UP' : 'DOWN';
+  const next5mSlot: ArahPrediksi =
+    pPredNext5m >= pPredCurrent ? 'UP' : 'DOWN';
+  const next10mSlot: ArahPrediksi =
+    pPredNext10m >= pPredNext5m ? 'UP' : 'DOWN';
+
+  const hitProbAtThreshold = (
+    horizonIdx: number,
+    thresholdPrice: number,
+    direction: ArahPrediksi
+  ): number => {
+    const horizon = res[horizonIdx];
+    const uReq = Math.log(
+      Math.max(thresholdPrice, 1e-8) / Math.max(hargaRef, 1e-8)
+    );
+    let probUp = 0;
     for (let i = 0; i < N_GRID; i++) {
-      phiKumulatif += Math.exp(GRID_U[i] - 0.5 * varU) * rho[i] * DU;
+      if (horizon.uGrid[i] >= uReq) {
+        probUp += horizon.rho[i] * horizon.du;
+      }
     }
-    return phiKumulatif;
+    probUp = clamp(probUp, 0.05, 0.95);
+    const rawWin = direction === 'UP' ? probUp : 1.0 - probUp;
+    return Math.round(clamp(rawWin * 100, 50, 95));
   };
 
-  const remainderSeconds = (waktuSekarangMs / 1000) % 300;
-  const fraksiSisaSlot = clamp(300 - remainderSeconds, 30, 300) / 300.0;
-
-  const phi0 = evolveAndMeasure(fraksiSisaSlot);
-  const phi1 = evolveAndMeasure(1.0);
-  const phi2 = evolveAndMeasure(1.0);
-
-  const P_pred_current = hargaSekarang * phi0;
-  const P_pred_next5m = hargaSekarang * phi1;
-  const P_pred_next10m = hargaSekarang * phi2;
-
-  const currentSlot: Direction = P_pred_current > effectiveOpen ? 'UP' : 'DOWN';
-  const next5mSlot: Direction = P_pred_next5m > P_pred_current ? 'UP' : 'DOWN';
-  const next10mSlot: Direction = P_pred_next10m > P_pred_next5m ? 'UP' : 'DOWN';
-
-  const expectedMoveBps =
-    effectiveOpen > 0 ? ((P_pred_current - effectiveOpen) / effectiveOpen) * 10000 : 0;
+  // Hitung luas peluang gelombang (∫ |ψ(u)|² du) untuk ketiga horizon sekaligus (50%–95%)
+  const initialWinProbPct = hitProbAtThreshold(0, openSlotBaru, currentSlot);
+  const next5mConfidencePct = hitProbAtThreshold(1, pPredCurrent, next5mSlot);
+  const next10mConfidencePct = hitProbAtThreshold(2, pPredNext5m, next10mSlot);
 
   return {
     currentSlot,
     next5mSlot,
     next10mSlot,
-    P_pred_current,
-    P_pred_next5m,
-    P_pred_next10m,
-    hargaSekarang,
-    openSlotBerjalan: effectiveOpen,
+    initialWinProbPct,
+    next5mConfidencePct,
+    next10mConfidencePct,
+    whaleTrapSignal,
     physics: {
-      hbar_5m,
-      v_drift,
-      tilt_total,
-      expectedMoveBps,
-      std_1m,
-      avgRangeRatio,
-      relVol,
-      ofiProxy5m,
-      ema9,
-      ema21,
-      vwap30,
-      fraksiSisaSlot,
+      hbar_5m: hbar5m,
+      v_drift: vDrift,
+      tilt: tiltTotal,
+      expectedMoveBps: (res[0].phi - 1.0) * 10000.0,
+    },
+  };
+}
+
+/**
+ * 2. DIJALANKAN SETIAP MENIT SELAMA SLOT BERJALAN:
+ * TIDAK mengubah arah prediksi; hanya menghitung ulang persentase BENAR / SALAH secara live.
+ */
+export function hitungProbabilitasBerjalan(
+  semuaCandles: Candle1m[],
+  waktuSekarangMs: number,
+  slotEndMs: number,
+  openSlotBerjalan: number,
+  arahTerkunci: ArahPrediksi
+): HasilProbabilitasBerjalan {
+  const { hbar5m, vDrift, tiltTotal } =
+    ekstrakParameterPasarDanWhale(semuaCandles);
+  const hargaSekarang =
+    semuaCandles[semuaCandles.length - 1]?.close ?? openSlotBerjalan;
+
+  const sisaMs = Math.max(slotEndMs - waktuSekarangMs, 15_000);
+  const fraksiSisa = clamp(sisaMs / 300_000, 0.05, 1.0);
+
+  const res = jalankanSolverGelombang(hbar5m, vDrift, tiltTotal, [fraksiSisa]);
+
+  // Jarak logaritmik yang dibutuhkan dari harga sekarang agar harga penutupan > openSlotBerjalan
+  const uReq = Math.log(
+    Math.max(openSlotBerjalan, 1e-8) / Math.max(hargaSekarang, 1e-8)
+  );
+  let probCloseAboveOpen = 0;
+  for (let i = 0; i < N_GRID; i++) {
+    if (res[0].uGrid[i] >= uReq) {
+      probCloseAboveOpen += res[0].rho[i] * res[0].du;
+    }
+  }
+  probCloseAboveOpen = clamp(probCloseAboveOpen, 0.01, 0.99);
+
+  const winProb =
+    arahTerkunci === 'UP' ? probCloseAboveOpen : 1.0 - probCloseAboveOpen;
+  const winProbabilityPct = Math.round(clamp(winProb * 100, 1, 99));
+  const lossProbabilityPct = 100 - winProbabilityPct;
+
+  return {
+    winProbabilityPct,
+    lossProbabilityPct,
+    expectedMoveBps: (res[0].phi - 1.0) * 10000.0,
+    physics: {
+      hbar_5m: hbar5m,
+      v_drift: vDrift,
+      tilt: tiltTotal,
+      expectedMoveBps: (res[0].phi - 1.0) * 10000.0,
     },
   };
 }
