@@ -9,6 +9,27 @@ export type WhaleTrapSignal =
   | 'BEAR_TRAP_LONG'
   | 'ABSORPTION';
 
+export type MarketBadgeId =
+  | 'BULL_TRAP'
+  | 'BEAR_TRAP'
+  | 'WHALE_ABSORPTION'
+  | 'VAR_SUPPORT'
+  | 'REVERSAL_UP'
+  | 'REVERSAL_DOWN'
+  | 'BULL_MOMENTUM'
+  | 'BEAR_MOMENTUM'
+  | 'VOLATILITY_SQUEEZE'
+  | 'VWAP_MAGNET';
+
+export interface ActiveMarketBadge {
+  id: MarketBadgeId;
+  label: string;
+  tone: 'bullish' | 'bearish' | 'warning' | 'neutral';
+  probabilityPct?: number;
+  invalidationPrice?: number;
+  expiresAtMs?: number;
+}
+
 export type DataSourceType =
   | 'binance-vision'
   | 'binance-api'
@@ -56,8 +77,9 @@ export interface ActiveSlotState {
   winProbabilityPct: number;   // Persentase peluang BENAR (1% - 99%)
   lossProbabilityPct: number;  // Persentase peluang SALAH (100 - winProbabilityPct)
   whaleTrapSignal?: WhaleTrapSignal;
+  activeBadges: ActiveMarketBadge[];
   lastEvaluatedMinuteMs: number;
-  lastUpdatedMs?: number;
+  lastUpdatedMs: number;
 }
 
 export interface PersistedRollerData {

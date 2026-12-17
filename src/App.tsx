@@ -15,6 +15,7 @@ import {
   savePersistedRollerData,
 } from './engine/rollerState';
 import {
+  evaluasiSinyalPasarDinamis,
   hitungProbabilitasBerjalan,
   kunciPrediksiSebelumSlot,
 } from './engine/uqcpe5m';
@@ -121,6 +122,15 @@ export default function App() {
         locked.currentSlot
       );
 
+      const activeBadges = evaluasiSinyalPasarDinamis(
+        allCandles,
+        currentNowMs,
+        openPrice,
+        locked.currentSlot,
+        running.winProbabilityPct,
+        []
+      );
+
       return {
         active: {
           slotStartMs,
@@ -135,6 +145,7 @@ export default function App() {
           winProbabilityPct: running.winProbabilityPct,
           lossProbabilityPct: running.lossProbabilityPct,
           whaleTrapSignal: locked.whaleTrapSignal,
+          activeBadges,
           lastEvaluatedMinuteMs:
             Math.floor(currentNowMs / ONE_MINUTE_MS) * ONE_MINUTE_MS,
           lastUpdatedMs: currentNowMs,
@@ -229,12 +240,21 @@ export default function App() {
             currentActive.openPrice,
             currentActive.currentPrediction
           );
+          const activeBadges = evaluasiSinyalPasarDinamis(
+            freshCandles,
+            currentNowMs,
+            currentActive.openPrice,
+            currentActive.currentPrediction,
+            running.winProbabilityPct,
+            currentActive.activeBadges ?? []
+          );
           nextActive = {
             ...currentActive,
             initialWinProbPct: initialWinProbPct ?? 50,
             next5mConfidencePct: next5mConfidencePct ?? 50,
             next10mConfidencePct: next10mConfidencePct ?? 50,
             whaleTrapSignal: currentActive.whaleTrapSignal ?? 'NONE',
+            activeBadges,
             winProbabilityPct: running.winProbabilityPct,
             lossProbabilityPct: running.lossProbabilityPct,
             lastEvaluatedMinuteMs: minuteBucketMs,
@@ -299,8 +319,18 @@ export default function App() {
           currentActive.currentPrediction
         );
 
+        const activeBadges = evaluasiSinyalPasarDinamis(
+          freshCandles,
+          effectiveNowMs,
+          currentActive.openPrice,
+          currentActive.currentPrediction,
+          running.winProbabilityPct,
+          currentActive.activeBadges ?? []
+        );
+
         const nextActive: ActiveSlotState = {
           ...currentActive,
+          activeBadges,
           winProbabilityPct: running.winProbabilityPct,
           lossProbabilityPct: running.lossProbabilityPct,
           lastUpdatedMs: effectiveNowMs,
@@ -435,8 +465,17 @@ export default function App() {
           baseActive.openPrice,
           baseActive.currentPrediction
         );
+        const activeBadges = evaluasiSinyalPasarDinamis(
+          nextCandles,
+          nextNowMs,
+          baseActive.openPrice,
+          baseActive.currentPrediction,
+          running.winProbabilityPct,
+          baseActive.activeBadges ?? []
+        );
         nextActive = {
           ...baseActive,
+          activeBadges,
           winProbabilityPct: running.winProbabilityPct,
           lossProbabilityPct: running.lossProbabilityPct,
           lastEvaluatedMinuteMs:

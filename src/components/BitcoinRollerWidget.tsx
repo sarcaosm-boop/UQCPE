@@ -6,9 +6,12 @@ import {
   formatRemainingMMSS,
   formatSlotHHMM,
   formatUSD,
-  formatWhaleLabel,
 } from '../engine/rollerState';
-import type { ActiveSlotState, HistorySlotEntry } from '../types/roller';
+import type {
+  ActiveMarketBadge,
+  ActiveSlotState,
+  HistorySlotEntry,
+} from '../types/roller';
 import { DirectionIndicator } from './DirectionIndicator';
 
 interface BitcoinRollerWidgetProps {
@@ -77,15 +80,21 @@ export const BitcoinRollerWidget: React.FC<BitcoinRollerWidgetProps> = ({
 
   const winProb = activeSlot?.winProbabilityPct ?? 50;
   const lossProb = activeSlot?.lossProbabilityPct ?? 100 - winProb;
-  const isPriceOpposingLocked =
-    !!activeSlot &&
-    hasPriceDelta &&
-    ((activeSlot.currentPrediction === 'UP' && livePrice < openPrice) ||
-      (activeSlot.currentPrediction === 'DOWN' && livePrice > openPrice));
-  const showReboundSupportNote = isPriceOpposingLocked && winProb >= 55;
-  const whaleSignal = activeSlot?.whaleTrapSignal ?? 'NONE';
-  const whaleBannerLabel = formatWhaleLabel(whaleSignal);
-  const isWhaleAnomaly = whaleSignal !== 'NONE';
+  const visibleBadges = (activeSlot?.activeBadges ?? []).slice(0, 2);
+
+  const getBadgeToneClass = (tone: ActiveMarketBadge['tone']): string => {
+    switch (tone) {
+      case 'bullish':
+        return 'border-[#3FB950]/45 bg-[#3FB950]/12 text-[#3FB950]';
+      case 'bearish':
+        return 'border-[#F85149]/45 bg-[#F85149]/12 text-[#F85149]';
+      case 'warning':
+        return 'border-[#F7931A]/45 bg-[#F7931A]/12 text-[#F7931A]';
+      case 'neutral':
+      default:
+        return 'border-[#58A6FF]/40 bg-[#58A6FF]/10 text-[#58A6FF]';
+    }
+  };
 
   return (
     <section
@@ -281,23 +290,25 @@ export const BitcoinRollerWidget: React.FC<BitcoinRollerWidgetProps> = ({
                   style={{ width: `${lossProb}%` }}
                 />
               </div>
-              {showReboundSupportNote && (
-                <div className="mt-1.5 text-center text-[10px] font-semibold text-[#F7931A]">
-                  ⚡ Variabel Menopang Pantulan
-                </div>
-              )}
             </div>
           )}
 
-          {/* Indikator Aktivitas Whale dalam Bahasa Sehari-hari */}
-          <div
-            className={`mt-2.5 flex items-center justify-center rounded-xl border px-2.5 py-1.5 text-[10.5px] font-semibold ${
-              isWhaleAnomaly
-                ? 'border-[#F7931A]/45 bg-[#F7931A]/12 text-[#F7931A]'
-                : 'border-[#30363D]/60 bg-[#0D1117]/45 text-[#8B949E]'
-            }`}
-          >
-            {whaleBannerLabel}
+          {/* Lencana Peringatan & Rezim Pasar Dinamis (Maks. 2 Prioritas Tertinggi) */}
+          <div className="mt-2.5 flex flex-col gap-1.5">
+            {visibleBadges.length > 0 ? (
+              visibleBadges.map((badge) => (
+                <div
+                  key={badge.id}
+                  className={`flex items-center justify-center rounded-xl border px-2.5 py-1.5 text-[10.5px] font-semibold transition-all duration-300 ${getBadgeToneClass(badge.tone)}`}
+                >
+                  {badge.label}
+                </div>
+              ))
+            ) : (
+              <div className="flex items-center justify-center rounded-xl border border-[#30363D]/60 bg-[#0D1117]/45 px-2.5 py-1.5 text-[10.5px] font-semibold text-[#8B949E] transition-all duration-300">
+                ✅ Kondisi Pasar Normal
+              </div>
+            )}
           </div>
         </div>
       </div>

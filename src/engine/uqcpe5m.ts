@@ -1,6 +1,8 @@
 import type {
+  ActiveMarketBadge,
   ArahPrediksi,
   Candle1m,
+  MarketBadgeId,
   UqcpePhysicsParams,
   WhaleTrapSignal,
 } from '../types/roller';
@@ -47,14 +49,23 @@ function computeEma(values: number[], period: number): number {
 /**
  * Ekstraksi parameter fisika pasar & pola perilaku Whale dari candle yang SUDAH TERTUTUP.
  */
-function ekstrakParameterPasarDanWhale(closedCandles: Candle1m[]): {
+interface ExtractedMarketParams {
   hbar5m: number;
   vDrift: number;
   tiltTotal: number;
   whaleTrapSignal: WhaleTrapSignal;
   whaleScore: number;
   cleanOfi5m: number;
-} {
+  atr14: number;
+  ema9: number;
+  swingHigh20: number;
+  swingLow20: number;
+  avgVol20: number;
+}
+
+function ekstrakParameterPasarDanWhale(
+  closedCandles: Candle1m[]
+): ExtractedMarketParams {
   const recent = closedCandles.slice(-60);
   if (recent.length === 0) {
     return {
@@ -64,6 +75,11 @@ function ekstrakParameterPasarDanWhale(closedCandles: Candle1m[]): {
       whaleTrapSignal: 'NONE',
       whaleScore: 0,
       cleanOfi5m: 0,
+      atr14: 0,
+      ema9: 0,
+      swingHigh20: 0,
+      swingLow20: 0,
+      avgVol20: 1,
     };
   }
 
@@ -220,6 +236,11 @@ function ekstrakParameterPasarDanWhale(closedCandles: Candle1m[]): {
     whaleTrapSignal,
     whaleScore: sweepScore + absorptionPenalty,
     cleanOfi5m,
+    atr14,
+    ema9,
+    swingHigh20,
+    swingLow20,
+    avgVol20,
   };
 }
 
@@ -535,4 +556,290 @@ export function hitungProbabilitasBerjalan(
       expectedMoveBps: (res[0].phi - 1.0) * 10000.0,
     },
   };
+}
+
+const BADGE_PRIORITY: Record<MarketBadgeId, number> = {
+  BULL_TRAP: 1,
+  BEAR_TRAP: 2,
+  WHALE_ABSORPTION: 3,
+  VAR_SUPPORT: 4,
+  REVERSAL_UP: 5,
+  REVERSAL_DOWN: 6,
+  BULL_MOMENTUM: 7,
+  BEAR_MOMENTUM: 8,
+  VOLATILITY_SQUEEZE: 9,
+  VWAP_MAGNET: 10,
+};
+
+/**
+ * 3. MESIN DETEKSI PERINGATAN DINAMIS, PEMBALIKAN ARAH & MOMENTUM 5m
+ * Dijalankan saat pra-slot dan diperbarui setiap 30 detik.
+ */
+export function evaluasiSinyalPasarDinamis(
+  candles: Candle1m[],
+  nowMs: number,
+  openPrice: number,
+  arahTerkunci: ArahPrediksi,
+  winProbabilityPct: number,
+  prevBadges: ActiveMarketBadge[] = []
+): ActiveMarketBadge[] {
+  const recent = candles.slice(-60);
+  if (recent.length === 0) return [];
+
+  const {
+    hbar5m,
+    vDrift,
+    tiltTotal,
+    cleanOfi5m,
+    atr14,
+    ema9,
+    swingHigh20,
+    swingLow20,
+    avgVol20,
+  } = ekstrakParameterPasarDanWhale(recent);
+
+  const last = recent[recent.length - 1];
+  const last3 = recent.slice(-3);
+  const hargaSekarang = last.close;
+  const safeAtr = Math.max(atr14, 1e-8);
+  const badgeMap = new Map<MarketBadgeId, ActiveMarketBadge>();
+
+  // 1. Cek Momentum Mikro-Rezim 5-Menitan (termasuk histeresis pembatalan dari prevBadges)
+  const hadBullMom = prevBadges.some((b) => b.id === 'BULL_MOMENTUM');
+  const hadBearMom = prevBadges.some((b) => b.id === 'BEAR_MOMENTUM');
+
+  const bullMomTriggered =
+    vDrift >= 0.16 && cleanOfi5m > 0.35 && hargaSekarang > ema9;
+  const bullMomMaintained =
+    hadBullMom && !(vDrift < 0.08 || hargaSekarang < ema9);
+  const isBullMomentum = bullMomTriggered || bullMomMaintained;
+
+  const bearMomTriggered =
+    vDrift <= -0.16 && cleanOfi5m < -0.35 && hargaSekarang < ema9;
+  const bearMomMaintained =
+    hadBearMom && !(vDrift > -0.08 || hargaSekarang > ema9);
+  const isBearMomentum = bearMomTriggered || bearMomMaintained;
+
+  if (isBullMomentum) {
+    badgeMap.set('BULL_MOMENTUM', {
+      id: 'BULL_MOMENTUM',
+      label: '🚀 Bull Momentum',
+      tone: 'bullish',
+    });
+  }
+  if (isBearMomentum) {
+    badgeMap.set('BEAR_MOMENTUM', {
+      id: 'BEAR_MOMENTUM',
+      label: '🔻 Bear Momentum',
+      tone: 'bearish',
+    });
+  }
+
+  // 2. Evaluasi Persistensi & Pembatalan Otomatis (prevBadges untuk Whale & Reversal & Squeeze & VWAP)
+  for (const prev of prevBadges) {
+    if (prev.expiresAtMs !== undefined && nowMs >= prev.expiresAtMs) {
+      continue;
+    }
+
+    if (prev.id === 'BULL_TRAP') {
+      if (
+        prev.invalidationPrice === undefined ||
+        hargaSekarang <= prev.invalidationPrice
+      ) {
+        badgeMap.set('BULL_TRAP', prev);
+      }
+    } else if (prev.id === 'BEAR_TRAP') {
+      if (
+        prev.invalidationPrice === undefined ||
+        hargaSekarang >= prev.invalidationPrice
+      ) {
+        badgeMap.set('BEAR_TRAP', prev);
+      }
+    } else if (prev.id === 'WHALE_ABSORPTION') {
+      if (
+        prev.invalidationPrice === undefined ||
+        Math.abs(hargaSekarang - prev.invalidationPrice) <= 0.6 * safeAtr
+      ) {
+        badgeMap.set('WHALE_ABSORPTION', prev);
+      }
+    } else if (prev.id === 'REVERSAL_UP') {
+      if (
+        !isBullMomentum &&
+        (prev.invalidationPrice === undefined ||
+          hargaSekarang >= prev.invalidationPrice)
+      ) {
+        badgeMap.set('REVERSAL_UP', prev);
+      }
+    } else if (prev.id === 'REVERSAL_DOWN') {
+      if (
+        !isBearMomentum &&
+        (prev.invalidationPrice === undefined ||
+          hargaSekarang <= prev.invalidationPrice)
+      ) {
+        badgeMap.set('REVERSAL_DOWN', prev);
+      }
+    }
+  }
+
+  // 3. Deteksi Perilaku Whale Baru (expiresAtMs = nowMs + 5 * 60_000)
+  const whaleExpireMs = nowMs + 5 * 60_000;
+  for (const c of last3) {
+    const range = Math.max(c.high - c.low, 1e-8);
+    const body = Math.abs(c.close - c.open);
+    const upperWick = c.high - Math.max(c.open, c.close);
+    const lowerWick = Math.min(c.open, c.close) - c.low;
+    const volRatio = c.volume / Math.max(avgVol20, 1e-8);
+
+    if (
+      c.high > swingHigh20 &&
+      upperWick / range > 0.5 &&
+      volRatio > 1.35 &&
+      hargaSekarang <= c.high
+    ) {
+      badgeMap.set('BULL_TRAP', {
+        id: 'BULL_TRAP',
+        label: '⚠️ Waspada Jebakan Whale',
+        tone: 'warning',
+        invalidationPrice: c.high,
+        expiresAtMs: whaleExpireMs,
+      });
+    }
+
+    const bearTrapInvalidation = c.low - 0.6 * safeAtr;
+    if (
+      c.low < swingLow20 &&
+      lowerWick / range > 0.5 &&
+      volRatio > 1.35 &&
+      hargaSekarang >= bearTrapInvalidation
+    ) {
+      badgeMap.set('BEAR_TRAP', {
+        id: 'BEAR_TRAP',
+        label: '🐋 Serapan Whale (Bear Trap)',
+        tone: 'bullish',
+        invalidationPrice: bearTrapInvalidation,
+        expiresAtMs: whaleExpireMs,
+      });
+    }
+
+    if (
+      volRatio > 1.8 &&
+      body < 0.35 * safeAtr &&
+      Math.abs(hargaSekarang - c.close) <= 0.6 * safeAtr
+    ) {
+      badgeMap.set('WHALE_ABSORPTION', {
+        id: 'WHALE_ABSORPTION',
+        label: '🛡️ Tembok Order Whale',
+        tone: 'warning',
+        invalidationPrice: c.close,
+        expiresAtMs: whaleExpireMs,
+      });
+    }
+  }
+
+  // 4. Penopang Variabel Saat Posisi Berlawanan (VAR_SUPPORT)
+  const isOpposing =
+    openPrice > 0 &&
+    ((arahTerkunci === 'UP' && hargaSekarang < openPrice) ||
+      (arahTerkunci === 'DOWN' && hargaSekarang > openPrice));
+  if (isOpposing && winProbabilityPct >= 55) {
+    badgeMap.set('VAR_SUPPORT', {
+      id: 'VAR_SUPPORT',
+      label:
+        arahTerkunci === 'UP'
+          ? '⚡ Variabel Menopang Rebound'
+          : '⚡ Variabel Menopang Koreksi Turun',
+      tone: arahTerkunci === 'UP' ? 'bullish' : 'bearish',
+      probabilityPct: winProbabilityPct,
+    });
+  } else {
+    badgeMap.delete('VAR_SUPPORT');
+  }
+
+  // 5. Kemungkinan Berbalik Arah Jelas Naik vs. Turun (REVERSAL_UP & REVERSAL_DOWN)
+  const lastRange = Math.max(last.high - last.low, 1e-8);
+  const lastUpperWick = last.high - Math.max(last.open, last.close);
+  const lastLowerWick = Math.min(last.open, last.close) - last.low;
+  const lastVolRatio = last.volume / Math.max(avgVol20, 1e-8);
+  const isGreenReversalVol = last.close > last.open && lastVolRatio > 1.25;
+  const isRedReversalVol = last.close < last.open && lastVolRatio > 1.25;
+
+  if (
+    !isBullMomentum &&
+    tiltTotal <= -0.05 &&
+    hargaSekarang < ema9 &&
+    (lastLowerWick / lastRange >= 0.45 || isGreenReversalVol || vDrift > 0.03)
+  ) {
+    const revUpScore =
+      Math.min(Math.abs(tiltTotal) / 0.12, 1) * 0.45 +
+      (lastLowerWick / lastRange) * 0.35 +
+      Math.max(cleanOfi5m, 0) * 0.2;
+    const probPct = Math.round(clamp(52 + revUpScore * 36, 52, 88));
+    const invUp = Math.min(...last3.map((c) => c.low)) - 0.35 * safeAtr;
+    if (hargaSekarang >= invUp) {
+      badgeMap.set('REVERSAL_UP', {
+        id: 'REVERSAL_UP',
+        label: `🔄 Potensi Pantulan Naik (${probPct}%)`,
+        tone: 'bullish',
+        probabilityPct: probPct,
+        invalidationPrice: invUp,
+        expiresAtMs: nowMs + 5 * 60_000,
+      });
+    }
+  }
+
+  if (
+    !isBearMomentum &&
+    tiltTotal >= 0.05 &&
+    hargaSekarang > ema9 &&
+    (lastUpperWick / lastRange >= 0.45 || isRedReversalVol || vDrift < -0.03)
+  ) {
+    const revDownScore =
+      Math.min(Math.abs(tiltTotal) / 0.12, 1) * 0.45 +
+      (lastUpperWick / lastRange) * 0.35 +
+      Math.max(-cleanOfi5m, 0) * 0.2;
+    const probPct = Math.round(clamp(52 + revDownScore * 36, 52, 88));
+    const invDown = Math.max(...last3.map((c) => c.high)) + 0.35 * safeAtr;
+    if (hargaSekarang <= invDown) {
+      badgeMap.set('REVERSAL_DOWN', {
+        id: 'REVERSAL_DOWN',
+        label: `🔄 Potensi Pembalikan Turun (${probPct}%)`,
+        tone: 'bearish',
+        probabilityPct: probPct,
+        invalidationPrice: invDown,
+        expiresAtMs: nowMs + 5 * 60_000,
+      });
+    }
+  }
+
+  // 6. Volatilitas Squeeze & Tarikan VWAP
+  const avgRange3 =
+    last3.reduce((acc, c) => acc + (c.high - c.low), 0) /
+    Math.max(last3.length, 1);
+  const hadSqueeze = prevBadges.some((b) => b.id === 'VOLATILITY_SQUEEZE');
+  if (
+    (hbar5m < 0.00055 && avgRange3 < 0.5 * safeAtr) ||
+    (hadSqueeze && avgRange3 <= 1.2 * safeAtr)
+  ) {
+    badgeMap.set('VOLATILITY_SQUEEZE', {
+      id: 'VOLATILITY_SQUEEZE',
+      label: '🗜️ Kompresi Siap Breakout',
+      tone: 'neutral',
+    });
+  }
+
+  const hadVwapMagnet = prevBadges.some((b) => b.id === 'VWAP_MAGNET');
+  if (
+    (Math.abs(tiltTotal) >= 0.09 && tiltTotal * vDrift < 0) ||
+    (hadVwapMagnet && Math.abs(tiltTotal) >= 0.04)
+  ) {
+    badgeMap.set('VWAP_MAGNET', {
+      id: 'VWAP_MAGNET',
+      label: '🧲 Tarikan VWAP',
+      tone: 'neutral',
+    });
+  }
+
+  return Array.from(badgeMap.values()).sort(
+    (a, b) => BADGE_PRIORITY[a.id] - BADGE_PRIORITY[b.id]
+  );
 }
