@@ -57,6 +57,7 @@ export interface ActiveSlotState {
   lossProbabilityPct: number;  // Persentase peluang SALAH (100 - winProbabilityPct)
   whaleTrapSignal?: WhaleTrapSignal;
   lastEvaluatedMinuteMs: number;
+  lastUpdatedMs?: number;
 }
 
 export interface PersistedRollerData {

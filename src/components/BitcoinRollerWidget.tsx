@@ -77,6 +77,12 @@ export const BitcoinRollerWidget: React.FC<BitcoinRollerWidgetProps> = ({
 
   const winProb = activeSlot?.winProbabilityPct ?? 50;
   const lossProb = activeSlot?.lossProbabilityPct ?? 100 - winProb;
+  const isPriceOpposingLocked =
+    !!activeSlot &&
+    hasPriceDelta &&
+    ((activeSlot.currentPrediction === 'UP' && livePrice < openPrice) ||
+      (activeSlot.currentPrediction === 'DOWN' && livePrice > openPrice));
+  const showReboundSupportNote = isPriceOpposingLocked && winProb >= 55;
   const whaleSignal = activeSlot?.whaleTrapSignal ?? 'NONE';
   const whaleBannerLabel = formatWhaleLabel(whaleSignal);
   const isWhaleAnomaly = whaleSignal !== 'NONE';
@@ -117,7 +123,7 @@ export const BitcoinRollerWidget: React.FC<BitcoinRollerWidgetProps> = ({
           </div>
 
           <span className="mt-1 inline-flex items-center rounded-full border border-[#30363D] bg-[#0D1117]/80 px-2.5 py-0.5 text-[10px] font-medium text-[#8B949E] whitespace-nowrap">
-            Live 1m Tick • Kelipatan 5 Menit
+            Live 30s Tick • Kelipatan 5 Menit
           </span>
         </div>
       </header>
@@ -275,6 +281,11 @@ export const BitcoinRollerWidget: React.FC<BitcoinRollerWidgetProps> = ({
                   style={{ width: `${lossProb}%` }}
                 />
               </div>
+              {showReboundSupportNote && (
+                <div className="mt-1.5 text-center text-[10px] font-semibold text-[#F7931A]">
+                  ⚡ Variabel Menopang Pantulan
+                </div>
+              )}
             </div>
           )}
 

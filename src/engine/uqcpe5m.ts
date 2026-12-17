@@ -53,6 +53,7 @@ function ekstrakParameterPasarDanWhale(closedCandles: Candle1m[]): {
   tiltTotal: number;
   whaleTrapSignal: WhaleTrapSignal;
   whaleScore: number;
+  cleanOfi5m: number;
 } {
   const recent = closedCandles.slice(-60);
   if (recent.length === 0) {
@@ -62,6 +63,7 @@ function ekstrakParameterPasarDanWhale(closedCandles: Candle1m[]): {
       tiltTotal: 0,
       whaleTrapSignal: 'NONE',
       whaleScore: 0,
+      cleanOfi5m: 0,
     };
   }
 
@@ -217,6 +219,7 @@ function ekstrakParameterPasarDanWhale(closedCandles: Candle1m[]): {
     tiltTotal,
     whaleTrapSignal,
     whaleScore: sweepScore + absorptionPenalty,
+    cleanOfi5m,
   };
 }
 
@@ -477,31 +480,48 @@ export function hitungProbabilitasBerjalan(
   openSlotBerjalan: number,
   arahTerkunci: ArahPrediksi
 ): HasilProbabilitasBerjalan {
-  const { hbar5m, vDrift, tiltTotal } =
+  const { hbar5m, vDrift, tiltTotal, whaleScore, cleanOfi5m } =
     ekstrakParameterPasarDanWhale(semuaCandles);
   const hargaSekarang =
     semuaCandles[semuaCandles.length - 1]?.close ?? openSlotBerjalan;
 
-  const sisaMs = Math.max(slotEndMs - waktuSekarangMs, 15_000);
-  const fraksiSisa = clamp(sisaMs / 300_000, 0.05, 1.0);
+  const sisaMs = Math.max(slotEndMs - waktuSekarangMs, 6_000);
+  const fraksiSisa = clamp(sisaMs / 300_000, 0.02, 1.0);
 
   const res = jalankanSolverGelombang(hbar5m, vDrift, tiltTotal, [fraksiSisa]);
+  const { uGrid, rho, du } = res[0];
 
-  // Jarak logaritmik yang dibutuhkan dari harga sekarang agar harga penutupan > openSlotBerjalan
+  // 1. Probabilitas Gelombang Geometris (probGeo) dengan Interpolasi Fraksional Sub-Grid
   const uReq = Math.log(
     Math.max(openSlotBerjalan, 1e-8) / Math.max(hargaSekarang, 1e-8)
   );
   let probCloseAboveOpen = 0;
   for (let i = 0; i < N_GRID; i++) {
-    if (res[0].uGrid[i] >= uReq) {
-      probCloseAboveOpen += res[0].rho[i] * res[0].du;
+    const uStart = uGrid[i];
+    const uEnd = i + 1 < N_GRID ? uGrid[i + 1] : uStart + du;
+    if (uReq <= uStart) {
+      probCloseAboveOpen += rho[i] * du;
+    } else if (uReq < uEnd) {
+      const fracCell = clamp((uEnd - uReq) / du, 0, 1);
+      probCloseAboveOpen += fracCell * rho[i] * du;
     }
   }
   probCloseAboveOpen = clamp(probCloseAboveOpen, 0.01, 0.99);
-
-  const winProb =
+  const probGeo =
     arahTerkunci === 'UP' ? probCloseAboveOpen : 1.0 - probCloseAboveOpen;
-  const winProbabilityPct = Math.round(clamp(winProb * 100, 1, 99));
+
+  // 2. Skor Keyakinan Variabel Struktural (cVar) tanpa bergantung jarak harga sesaat
+  const dLock = arahTerkunci === 'UP' ? 1 : -1;
+  const rawConviction =
+    dLock *
+    (3.2 * vDrift + 2.4 * whaleScore + 1.5 * cleanOfi5m - 2.0 * tiltTotal);
+  const cVar = clamp(1 / (1 + Math.exp(-rawConviction)), 0.12, 0.94);
+
+  // 3. Gabungkan cVar dengan probGeo menggunakan peluruhan waktu alphaVar
+  const alphaVar = Math.pow(fraksiSisa, 0.55);
+  const blendedWinProb = alphaVar * cVar + (1 - alphaVar) * probGeo;
+
+  const winProbabilityPct = Math.round(clamp(blendedWinProb * 100, 1, 99));
   const lossProbabilityPct = 100 - winProbabilityPct;
 
   return {

@@ -31,6 +31,8 @@ import type {
   UqcpePhysicsParams,
 } from './types/roller';
 
+const HALF_MINUTE_MS = 30_000;
+
 export default function App() {
   const isOnline = useOnlineStatus();
 
@@ -54,6 +56,9 @@ export default function App() {
   const simOffsetMsRef = useRef<number>(0);
   const lastProcessedMinuteRef = useRef<number>(
     Math.floor(Date.now() / ONE_MINUTE_MS) * ONE_MINUTE_MS
+  );
+  const lastProcessedHalfMinuteRef = useRef<number>(
+    Math.floor(Date.now() / HALF_MINUTE_MS) * HALF_MINUTE_MS
   );
   const isFetchingRef = useRef<boolean>(false);
 
@@ -132,6 +137,7 @@ export default function App() {
           whaleTrapSignal: locked.whaleTrapSignal,
           lastEvaluatedMinuteMs:
             Math.floor(currentNowMs / ONE_MINUTE_MS) * ONE_MINUTE_MS,
+          lastUpdatedMs: currentNowMs,
         },
         physics: running.physics,
       };
@@ -232,6 +238,7 @@ export default function App() {
             winProbabilityPct: running.winProbabilityPct,
             lossProbabilityPct: running.lossProbabilityPct,
             lastEvaluatedMinuteMs: minuteBucketMs,
+            lastUpdatedMs: currentNowMs,
           };
           nextPhysics = running.physics;
         } else {
@@ -249,6 +256,8 @@ export default function App() {
         }
 
         lastProcessedMinuteRef.current = minuteBucketMs;
+        lastProcessedHalfMinuteRef.current =
+          Math.floor(currentNowMs / HALF_MINUTE_MS) * HALF_MINUTE_MS;
         setNowMs(currentNowMs);
         commitState(
           workingHistory,
@@ -266,14 +275,60 @@ export default function App() {
     [commitState, lockNewSlot]
   );
 
+  // Pembaruan probabilitas tiap setengah menit (:30) tanpa mengubah arah terkunci
+  const refreshHalfMinuteProbability = useCallback(
+    async (effectiveNowMs: number) => {
+      if (isFetchingRef.current || simOffsetMsRef.current !== 0) return;
+      const currentActive = activeSlotRef.current;
+      if (!currentActive || effectiveNowMs >= currentActive.slotEndMs) return;
+
+      isFetchingRef.current = true;
+      try {
+        const res = await fetchLatestCandles1m(effectiveNowMs);
+        if (simOffsetMsRef.current !== 0) return;
+        const freshCandles = res.candles;
+        const latestPrice =
+          freshCandles[freshCandles.length - 1]?.close ?? 0;
+        if (latestPrice <= 0) return;
+
+        const running = hitungProbabilitasBerjalan(
+          freshCandles,
+          effectiveNowMs,
+          currentActive.slotEndMs,
+          currentActive.openPrice,
+          currentActive.currentPrediction
+        );
+
+        const nextActive: ActiveSlotState = {
+          ...currentActive,
+          winProbabilityPct: running.winProbabilityPct,
+          lossProbabilityPct: running.lossProbabilityPct,
+          lastUpdatedMs: effectiveNowMs,
+        };
+
+        setDataSource(res.source);
+        commitState(
+          historyRef.current,
+          nextActive,
+          freshCandles,
+          running.physics,
+          latestPrice,
+          true
+        );
+      } finally {
+        isFetchingRef.current = false;
+      }
+    },
+    [commitState]
+  );
+
   // Initial load + instant backfill
   useEffect(() => {
     void syncWithLiveFeed(true);
   }, [syncWithLiveFeed]);
 
-  // Real-time 1s clock watcher for exact :00 minute tick (+650ms close settle) & 15s live price refresh
+  // Real-time 1s clock watcher for exact :00 minute tick (+650ms close settle) & :30 half-minute probability tick
   useEffect(() => {
-    let priceTickCounter = 0;
     let minuteDelayTimer: number | null = null;
 
     const timer = window.setInterval(() => {
@@ -282,11 +337,13 @@ export default function App() {
 
       const minuteBucketMs =
         Math.floor(effectiveNow / ONE_MINUTE_MS) * ONE_MINUTE_MS;
+      const halfMinuteBucketMs =
+        Math.floor(effectiveNow / HALF_MINUTE_MS) * HALF_MINUTE_MS;
 
       if (simOffsetMsRef.current === 0) {
         if (minuteBucketMs > lastProcessedMinuteRef.current) {
           lastProcessedMinuteRef.current = minuteBucketMs;
-          priceTickCounter = 0;
+          lastProcessedHalfMinuteRef.current = halfMinuteBucketMs;
           if (minuteDelayTimer !== null) {
             window.clearTimeout(minuteDelayTimer);
           }
@@ -294,20 +351,9 @@ export default function App() {
           minuteDelayTimer = window.setTimeout(() => {
             void syncWithLiveFeed(false);
           }, 650);
-        } else {
-          priceTickCounter += 1;
-          if (priceTickCounter >= 15 && !isFetchingRef.current) {
-            priceTickCounter = 0;
-            void fetchLatestCandles1m(effectiveNow).then((res) => {
-              if (simOffsetMsRef.current !== 0) return;
-              const latest = res.candles[res.candles.length - 1]?.close;
-              if (latest && latest > 0) {
-                setLivePrice(latest);
-                setDataSource(res.source);
-                candlesRef.current = res.candles;
-              }
-            });
-          }
+        } else if (halfMinuteBucketMs > lastProcessedHalfMinuteRef.current) {
+          lastProcessedHalfMinuteRef.current = halfMinuteBucketMs;
+          void refreshHalfMinuteProbability(effectiveNow);
         }
       }
     }, 1000);
@@ -318,7 +364,7 @@ export default function App() {
         window.clearTimeout(minuteDelayTimer);
       }
     };
-  }, [syncWithLiveFeed]);
+  }, [syncWithLiveFeed, refreshHalfMinuteProbability]);
 
   // Step forward 1 simulated minute
   const stepSimulatedMinute = useCallback(
@@ -395,6 +441,7 @@ export default function App() {
           lossProbabilityPct: running.lossProbabilityPct,
           lastEvaluatedMinuteMs:
             Math.floor(nextNowMs / ONE_MINUTE_MS) * ONE_MINUTE_MS,
+          lastUpdatedMs: nextNowMs,
         };
         nextPhysics = running.physics;
       }
