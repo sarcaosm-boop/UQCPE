@@ -3,6 +3,7 @@ import type {
   ArahPrediksi,
   Candle1m,
   MarketBadgeId,
+  MarketMicrostructure,
   UqcpePhysicsParams,
   WhaleTrapSignal,
 } from '../types/roller';
@@ -22,6 +23,7 @@ export interface HasilKunciPraSlot {
   next5mConfidencePct: number;
   next10mConfidencePct: number;
   whaleTrapSignal: WhaleTrapSignal;
+  microstructureUsed: boolean;
   physics: UqcpePhysicsParams;
 }
 
@@ -29,6 +31,8 @@ export interface HasilProbabilitasBerjalan {
   winProbabilityPct: number;
   lossProbabilityPct: number;
   expectedMoveBps: number;
+  bohmianFlux: number;
+  microstructureUsed: boolean;
   physics: UqcpePhysicsParams;
 }
 
@@ -47,7 +51,8 @@ function computeEma(values: number[], period: number): number {
 }
 
 /**
- * Ekstraksi parameter fisika pasar & pola perilaku Whale dari candle yang SUDAH TERTUTUP.
+ * Ekstraksi parameter fisika pasar & pola perilaku Whale dari candle yang SUDAH TERTUTUP
+ * plus injeksi mikrostruktur Order Book & Futures real-time.
  */
 interface ExtractedMarketParams {
   hbar5m: number;
@@ -64,7 +69,8 @@ interface ExtractedMarketParams {
 }
 
 function ekstrakParameterPasarDanWhale(
-  closedCandles: Candle1m[]
+  closedCandles: Candle1m[],
+  microstructure?: MarketMicrostructure
 ): ExtractedMarketParams {
   const recent = closedCandles.slice(-60);
   if (recent.length === 0) {
@@ -196,18 +202,36 @@ function ekstrakParameterPasarDanWhale(
   const ema9 = computeEma(closes, 9);
   const ema21 = computeEma(closes, 21);
 
-  // Gabungan drift: mengurangi bobot momentum sesaat dan memprioritaskan struktur + anti-whale-trap
-  const vDrift = clamp(
-    0.14 * cleanOfi5m +
-      0.06 * Math.log(Math.max(ema9, 1e-8) / Math.max(ema21, 1e-8)) +
-      14.0 * structureShift +
-      0.24 * sweepScore +
-      absorptionPenalty,
-    -0.45,
-    0.45
-  );
+  // Injeksi Mikrostruktur Order Book (obi20) & Futures Taker Flow
+  const obiTerm = microstructure?.depthConnected
+    ? 0.14 * clamp(microstructure.obi20, -1, 1)
+    : 0;
+  const takerTerm = microstructure?.futuresConnected
+    ? 0.12 *
+      clamp(Math.log(Math.max(microstructure.takerBuySellRatio, 0.25)), -1, 1)
+    : 0;
 
-  // 4. Kemiringan Potensial Pemulih (VWAP 30m yang diredam saat terjadi sweep)
+  let rawVDrift =
+    0.14 * cleanOfi5m +
+    0.06 * Math.log(Math.max(ema9, 1e-8) / Math.max(ema21, 1e-8)) +
+    14.0 * structureShift +
+    0.24 * sweepScore +
+    absorptionPenalty +
+    obiTerm +
+    takerTerm;
+
+  // Redaman short-covering: jika harga/dorongan naik disertai penurunan Open Interest (oiDeltaPct < -0.15%)
+  if (
+    microstructure?.futuresConnected &&
+    microstructure.oiDeltaPct < -0.15 &&
+    (rawVDrift > 0 || structureShift > 0)
+  ) {
+    rawVDrift *= 0.55;
+  }
+
+  const vDrift = clamp(rawVDrift, -0.45, 0.45);
+
+  // 4. Kemiringan Potensial Pemulih (VWAP 30m)
   const last30 = recent.slice(-30);
   const totalVol30 = Math.max(
     last30.reduce((s, c) => s + c.volume, 0),
@@ -297,23 +321,50 @@ export function fftRadix2(
   }
 }
 
+interface WaveHorizonOutput {
+  phi: number;
+  uGrid: Float64Array;
+  rho: Float64Array;
+  psiRe: Float64Array;
+  psiIm: Float64Array;
+  du: number;
+}
+
 function jalankanSolverGelombang(
   hbar5m: number,
   vDrift: number,
   tiltTotal: number,
-  horizonFractions: number[]
-): Array<{ phi: number; uGrid: Float64Array; rho: Float64Array; du: number }> {
+  horizonFractions: number[],
+  microstructure?: MarketMicrostructure
+): WaveHorizonOutput[] {
   const du = (2.0 * U_MAX) / N_GRID;
   const uGrid = new Float64Array(N_GRID);
   const kFreq = new Float64Array(N_GRID);
   const vEff = new Float64Array(N_GRID);
+
+  const hasDepth = Boolean(microstructure?.depthConnected);
+  const askStrength = hasDepth ? microstructure!.askWallStrength : 0;
+  const bidStrength = hasDepth ? microstructure!.bidWallStrength : 0;
+  const askDist = hasDepth ? microstructure!.askWallLogDist : 0;
+  const bidDist = hasDepth ? microstructure!.bidWallLogDist : 0;
 
   for (let i = 0; i < N_GRID; i++) {
     const u = -U_MAX + i * du;
     uGrid[i] = u;
     const k = i < N_GRID / 2 ? i : i - N_GRID;
     kFreq[i] = (2.0 * Math.PI * k) / (N_GRID * du);
-    vEff[i] = 0.5 * K0_5M * u * u + tiltTotal * u;
+
+    // Potensial Penghalang/Magnet Tembok Order Book (W_OB)
+    const wAsk =
+      askStrength > 0
+        ? askStrength * 0.04 * Math.exp(-Math.pow((u - askDist) / 0.0015, 2))
+        : 0;
+    const wBid =
+      bidStrength > 0
+        ? -bidStrength * 0.04 * Math.exp(-Math.pow((u - bidDist) / 0.0015, 2))
+        : 0;
+
+    vEff[i] = 0.5 * K0_5M * u * u + tiltTotal * u + wAsk + wBid;
   }
 
   const omega0 = Math.sqrt(K0_5M / M_NET);
@@ -330,12 +381,7 @@ function jalankanSolverGelombang(
   const norm = Math.sqrt(Math.max(normSq, 1e-18));
   for (let i = 0; i < N_GRID; i++) psiRe[i] /= norm;
 
-  const outputs: Array<{
-    phi: number;
-    uGrid: Float64Array;
-    rho: Float64Array;
-    du: number;
-  }> = [];
+  const outputs: WaveHorizonOutput[] = [];
   let prevPhi = 1.0;
 
   for (const frac of horizonFractions) {
@@ -386,14 +432,19 @@ function jalankanSolverGelombang(
     }
 
     const rhoArr = new Float64Array(N_GRID);
+    const snapPsiRe = new Float64Array(N_GRID);
+    const snapPsiIm = new Float64Array(N_GRID);
     let sumRho = 0;
     for (let i = 0; i < N_GRID; i++) {
       rhoArr[i] = psiRe[i] * psiRe[i] + psiIm[i] * psiIm[i];
       sumRho += rhoArr[i] * du;
     }
+    const normFactor = Math.sqrt(Math.max(sumRho, 1e-18));
     let meanU = 0;
     for (let i = 0; i < N_GRID; i++) {
       rhoArr[i] /= Math.max(sumRho, 1e-18);
+      snapPsiRe[i] = psiRe[i] / normFactor;
+      snapPsiIm[i] = psiIm[i] / normFactor;
       meanU += uGrid[i] * rhoArr[i] * du;
     }
     let varU = 0;
@@ -409,6 +460,8 @@ function jalankanSolverGelombang(
       phi: kumulatifPhi / prevPhi,
       uGrid,
       rho: rhoArr,
+      psiRe: snapPsiRe,
+      psiIm: snapPsiIm,
       du,
     });
     prevPhi = kumulatifPhi;
@@ -423,10 +476,11 @@ function jalankanSolverGelombang(
  */
 export function kunciPrediksiSebelumSlot(
   candlesSebelumSlot: Candle1m[],
-  openSlotBaru: number
+  openSlotBaru: number,
+  microstructure?: MarketMicrostructure
 ): HasilKunciPraSlot {
   const { hbar5m, vDrift, tiltTotal, whaleTrapSignal } =
-    ekstrakParameterPasarDanWhale(candlesSebelumSlot);
+    ekstrakParameterPasarDanWhale(candlesSebelumSlot, microstructure);
 
   const hargaRef =
     candlesSebelumSlot[candlesSebelumSlot.length - 1]?.close ?? openSlotBaru;
@@ -434,7 +488,8 @@ export function kunciPrediksiSebelumSlot(
     hbar5m,
     vDrift,
     tiltTotal,
-    [1.0, 1.0, 1.0]
+    [1.0, 1.0, 1.0],
+    microstructure
   );
 
   const pPredCurrent = hargaRef * res[0].phi;
@@ -459,8 +514,13 @@ export function kunciPrediksiSebelumSlot(
     );
     let probUp = 0;
     for (let i = 0; i < N_GRID; i++) {
-      if (horizon.uGrid[i] >= uReq) {
+      const uStart = horizon.uGrid[i];
+      const uEnd = i + 1 < N_GRID ? horizon.uGrid[i + 1] : uStart + horizon.du;
+      if (uReq <= uStart) {
         probUp += horizon.rho[i] * horizon.du;
+      } else if (uReq < uEnd) {
+        const fracCell = clamp((uEnd - uReq) / horizon.du, 0, 1);
+        probUp += fracCell * horizon.rho[i] * horizon.du;
       }
     }
     probUp = clamp(probUp, 0.05, 0.95);
@@ -473,6 +533,11 @@ export function kunciPrediksiSebelumSlot(
   const next5mConfidencePct = hitProbAtThreshold(1, pPredCurrent, next5mSlot);
   const next10mConfidencePct = hitProbAtThreshold(2, pPredNext5m, next10mSlot);
 
+  const microstructureUsed = Boolean(
+    microstructure &&
+      (microstructure.depthConnected || microstructure.futuresConnected)
+  );
+
   return {
     currentSlot,
     next5mSlot,
@@ -481,6 +546,7 @@ export function kunciPrediksiSebelumSlot(
     next5mConfidencePct,
     next10mConfidencePct,
     whaleTrapSignal,
+    microstructureUsed,
     physics: {
       hbar_5m: hbar5m,
       v_drift: vDrift,
@@ -491,7 +557,7 @@ export function kunciPrediksiSebelumSlot(
 }
 
 /**
- * 2. DIJALANKAN SETIAP MENIT SELAMA SLOT BERJALAN:
+ * 2. DIJALANKAN SETIAP 30 DETIK SELAMA SLOT BERJALAN:
  * TIDAK mengubah arah prediksi; hanya menghitung ulang persentase BENAR / SALAH secara live.
  */
 export function hitungProbabilitasBerjalan(
@@ -499,18 +565,25 @@ export function hitungProbabilitasBerjalan(
   waktuSekarangMs: number,
   slotEndMs: number,
   openSlotBerjalan: number,
-  arahTerkunci: ArahPrediksi
+  arahTerkunci: ArahPrediksi,
+  microstructure?: MarketMicrostructure
 ): HasilProbabilitasBerjalan {
   const { hbar5m, vDrift, tiltTotal, whaleScore, cleanOfi5m } =
-    ekstrakParameterPasarDanWhale(semuaCandles);
+    ekstrakParameterPasarDanWhale(semuaCandles, microstructure);
   const hargaSekarang =
     semuaCandles[semuaCandles.length - 1]?.close ?? openSlotBerjalan;
 
   const sisaMs = Math.max(slotEndMs - waktuSekarangMs, 6_000);
   const fraksiSisa = clamp(sisaMs / 300_000, 0.02, 1.0);
 
-  const res = jalankanSolverGelombang(hbar5m, vDrift, tiltTotal, [fraksiSisa]);
-  const { uGrid, rho, du } = res[0];
+  const res = jalankanSolverGelombang(
+    hbar5m,
+    vDrift,
+    tiltTotal,
+    [fraksiSisa],
+    microstructure
+  );
+  const { uGrid, rho, psiRe, psiIm, du } = res[0];
 
   // 1. Probabilitas Gelombang Geometris (probGeo) dengan Interpolasi Fraksional Sub-Grid
   const uReq = Math.log(
@@ -528,27 +601,59 @@ export function hitungProbabilitasBerjalan(
     }
   }
   probCloseAboveOpen = clamp(probCloseAboveOpen, 0.01, 0.99);
-  const probGeo =
+  const baseProbGeo =
     arahTerkunci === 'UP' ? probCloseAboveOpen : 1.0 - probCloseAboveOpen;
 
-  // 2. Skor Keyakinan Variabel Struktural (cVar) tanpa bergantung jarak harga sesaat
+  // 2. Fluks Probabilitas Bohmian (J) pada titik uReq: Im(ψ* ∂_u ψ)
+  const rawIdx = Math.round((uReq - uGrid[0]) / du);
+  const idxReq = Math.max(1, Math.min(N_GRID - 2, rawIdx));
+  const dPsiRe = (psiRe[idxReq + 1] - psiRe[idxReq - 1]) / (2.0 * du);
+  const dPsiIm = (psiIm[idxReq + 1] - psiIm[idxReq - 1]) / (2.0 * du);
+  const bohmianFlux =
+    (hbar5m / M_NET) * (psiRe[idxReq] * dPsiIm - psiIm[idxReq] * dPsiRe);
+
   const dLock = arahTerkunci === 'UP' ? 1 : -1;
+  const bohmianFluxBias = clamp(
+    dLock * Math.tanh(bohmianFlux * 120.0) * 0.08,
+    -0.08,
+    0.08
+  );
+  const probGeo = clamp(baseProbGeo + bohmianFluxBias, 0.01, 0.99);
+
+  // 3. Skor Keyakinan Variabel Struktural (cVar) + mikrostruktur order book/taker
+  const obiBoost = microstructure?.depthConnected
+    ? 0.8 * microstructure.obi20
+    : 0;
+  const takerBoost = microstructure?.futuresConnected
+    ? 0.6 * microstructure.takerImbalance
+    : 0;
   const rawConviction =
     dLock *
-    (3.2 * vDrift + 2.4 * whaleScore + 1.5 * cleanOfi5m - 2.0 * tiltTotal);
+    (3.2 * vDrift +
+      2.4 * whaleScore +
+      1.5 * cleanOfi5m +
+      obiBoost +
+      takerBoost -
+      2.0 * tiltTotal);
   const cVar = clamp(1 / (1 + Math.exp(-rawConviction)), 0.12, 0.94);
 
-  // 3. Gabungkan cVar dengan probGeo menggunakan peluruhan waktu alphaVar
+  // 4. Gabungkan cVar dengan probGeo menggunakan peluruhan waktu alphaVar
   const alphaVar = Math.pow(fraksiSisa, 0.55);
   const blendedWinProb = alphaVar * cVar + (1 - alphaVar) * probGeo;
 
   const winProbabilityPct = Math.round(clamp(blendedWinProb * 100, 1, 99));
   const lossProbabilityPct = 100 - winProbabilityPct;
+  const microstructureUsed = Boolean(
+    microstructure &&
+      (microstructure.depthConnected || microstructure.futuresConnected)
+  );
 
   return {
     winProbabilityPct,
     lossProbabilityPct,
     expectedMoveBps: (res[0].phi - 1.0) * 10000.0,
+    bohmianFlux,
+    microstructureUsed,
     physics: {
       hbar_5m: hbar5m,
       v_drift: vDrift,

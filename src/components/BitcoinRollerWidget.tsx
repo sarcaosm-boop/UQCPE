@@ -40,7 +40,14 @@ export const BitcoinRollerWidget: React.FC<BitcoinRollerWidgetProps> = ({
       ? [...Array(3 - recentThree.length).fill(null), ...recentThree]
       : recentThree;
 
-  const { benar, salah, seri, accuracyPct } = computeAccuracyStats(history);
+  const {
+    benar,
+    salah,
+    seri,
+    overallAccuracyPct,
+    qualifiedDecided,
+    qualifiedAccuracyPct,
+  } = computeAccuracyStats(history);
 
   const currentSlotEndMs = activeSlot
     ? activeSlot.slotEndMs
@@ -80,6 +87,8 @@ export const BitcoinRollerWidget: React.FC<BitcoinRollerWidgetProps> = ({
 
   const winProb = activeSlot?.winProbabilityPct ?? 50;
   const lossProb = activeSlot?.lossProbabilityPct ?? 100 - winProb;
+  const initialProb = activeSlot?.initialWinProbPct ?? winProb;
+  const isQuietZone = Boolean(activeSlot && initialProb < 58);
   const visibleBadges = (activeSlot?.activeBadges ?? []).slice(0, 2);
 
   const getBadgeToneClass = (tone: ActiveMarketBadge['tone']): string => {
@@ -241,8 +250,7 @@ export const BitcoinRollerWidget: React.FC<BitcoinRollerWidgetProps> = ({
                 />
                 {activeSlot && (
                   <span className="inline-flex items-center rounded-md border border-[#30363D] bg-[#0D1117]/85 px-1.5 py-0.5 font-mono-tabular text-[9.5px] font-bold tracking-wide text-[#E6EDF3] whitespace-nowrap">
-                    🔒 {activeSlot.currentPrediction} • Awal{' '}
-                    {activeSlot.initialWinProbPct ?? activeSlot.winProbabilityPct}%
+                    🔒 {activeSlot.currentPrediction} • Awal {initialProb}%
                   </span>
                 )}
               </div>
@@ -258,6 +266,15 @@ export const BitcoinRollerWidget: React.FC<BitcoinRollerWidgetProps> = ({
               </span>
             </div>
           </div>
+
+          {/* Pil Filter Zona Hening (<58%) */}
+          {isQuietZone && (
+            <div className="mt-2 flex items-center justify-center">
+              <span className="inline-flex items-center rounded-full border border-[#8B949E]/45 bg-[#0D1117]/80 px-3 py-0.5 text-[10px] font-bold tracking-wide text-[#C9D1D9]">
+                ⏸️ ZONA HENING • Sinyal Tipis (&lt;58%)
+              </span>
+            </div>
+          )}
 
           {/* Perbandingan Harga Live vs Open Slot */}
           <div className="mt-2 flex items-center justify-between gap-2 rounded-xl bg-[#0D1117]/55 px-2.5 py-1.5 border border-[#30363D]/60">
@@ -374,20 +391,23 @@ export const BitcoinRollerWidget: React.FC<BitcoinRollerWidgetProps> = ({
       </div>
 
       {/* 6. FOOTER WIDGET */}
-      <footer className="mt-4 flex items-center justify-between gap-3 border-t border-[#30363D]/80 pt-3.5">
+      <footer className="mt-4 flex items-center justify-between gap-2.5 border-t border-[#30363D]/80 pt-3.5">
         <button
           type="button"
           onClick={onOpenRecap}
-          className="inline-flex min-h-[44px] items-center justify-center rounded-xl border border-[#30363D] bg-[#21262D] px-3.5 py-2 text-[11px] font-bold tracking-wide text-[#E6EDF3] transition-colors hover:border-[#8B949E] hover:bg-[#2B313A] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#58A6FF] whitespace-nowrap cursor-pointer"
+          className="inline-flex min-h-[44px] items-center justify-center rounded-xl border border-[#30363D] bg-[#21262D] px-3 py-2 text-[11px] font-bold tracking-wide text-[#E6EDF3] transition-colors hover:border-[#8B949E] hover:bg-[#2B313A] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#58A6FF] whitespace-nowrap cursor-pointer"
         >
-          RIWAYAT & REKAPITULASI
+          RIWAYAT &amp; REKAPITULASI
         </button>
 
-        <div className="text-right shrink-0">
-          <div className="font-mono-tabular text-sm font-extrabold text-white">
-            AKURASI: {accuracyPct}%
+        <div className="text-right min-w-0">
+          <div className="font-mono-tabular text-[12px] font-extrabold text-white whitespace-nowrap">
+            AKURASI SINYAL (≥58%):{' '}
+            {qualifiedDecided > 0 ? `${qualifiedAccuracyPct}%` : '--%'}
           </div>
-          <div className="mt-0.5 inline-flex items-center gap-1.5 rounded-lg border border-[#30363D]/80 bg-[#0D1117]/70 px-2 py-0.5 font-mono-tabular text-[10.5px] font-semibold text-[#C9D1D9]">
+          <div className="mt-0.5 inline-flex items-center gap-1 rounded-lg border border-[#30363D]/80 bg-[#0D1117]/70 px-2 py-0.5 font-mono-tabular text-[10px] font-semibold text-[#C9D1D9] whitespace-nowrap">
+            <span>Semua Slot: {overallAccuracyPct}%</span>
+            <span className="text-[#484F58]">•</span>
             <span className="text-[#3FB950]">B: {benar}</span>
             <span className="text-[#484F58]">|</span>
             <span className="text-[#F85149]">S: {salah}</span>

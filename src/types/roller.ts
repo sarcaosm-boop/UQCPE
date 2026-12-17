@@ -30,6 +30,20 @@ export interface ActiveMarketBadge {
   expiresAtMs?: number;
 }
 
+export interface MarketMicrostructure {
+  obi20: number;
+  takerBuySellRatio: number;
+  takerImbalance: number;
+  oiDeltaPct: number;
+  bidWallLogDist: number;
+  askWallLogDist: number;
+  bidWallStrength: number;
+  askWallStrength: number;
+  depthConnected: boolean;
+  futuresConnected: boolean;
+  fetchedAtMs: number;
+}
+
 export type DataSourceType =
   | 'binance-vision'
   | 'binance-api'
@@ -62,6 +76,10 @@ export interface HistorySlotEntry {
   evaluatedAtMs: number;
   isBackfilled?: boolean;
   whaleTrapSignal?: WhaleTrapSignal;
+  initialWinProbPct: number;
+  isQualifiedSignal: boolean;
+  signalTags: string[];
+  microstructureUsed: boolean;
 }
 
 export interface ActiveSlotState {
@@ -74,8 +92,11 @@ export interface ActiveSlotState {
   initialWinProbPct: number;
   next5mConfidencePct: number;
   next10mConfidencePct: number;
-  winProbabilityPct: number;   // Persentase peluang BENAR (1% - 99%)
-  lossProbabilityPct: number;  // Persentase peluang SALAH (100 - winProbabilityPct)
+  winProbabilityPct: number; // Persentase peluang BENAR (1% - 99%)
+  lossProbabilityPct: number; // Persentase peluang SALAH (100 - winProbabilityPct)
+  isQualifiedSignal: boolean;
+  signalTags: string[];
+  microstructureUsed: boolean;
   whaleTrapSignal?: WhaleTrapSignal;
   activeBadges: ActiveMarketBadge[];
   lastEvaluatedMinuteMs: number;

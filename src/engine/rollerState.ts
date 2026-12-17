@@ -1,4 +1,7 @@
-import { kunciPrediksiSebelumSlot } from '../engine/uqcpe5m';
+import {
+  evaluasiSinyalPasarDinamis,
+  kunciPrediksiSebelumSlot,
+} from '../engine/uqcpe5m';
 import type {
   ActiveSlotState,
   ArahPrediksi,
@@ -12,6 +15,8 @@ import type {
 export const STORAGE_KEY = 'btc_5m_roller_state_v1';
 export const FIVE_MINUTES_MS = 300_000;
 export const ONE_MINUTE_MS = 60_000;
+export const DEFAULT_QUALIFIED_THRESHOLD = 58;
+export const DEFAULT_CONFIDENCE_THRESHOLD = DEFAULT_QUALIFIED_THRESHOLD;
 
 const INDONESIAN_MONTHS = [
   'JANUARI',
@@ -72,28 +77,178 @@ export function evaluateSlotOutcome(
   return 'SALAH';
 }
 
-export function computeAccuracyStats(entries: HistorySlotEntry[]) {
+export interface AccuracyBreakdownStats {
+  total: number;
+  benar: number;
+  salah: number;
+  seri: number;
+  decided: number;
+  overallAccuracyPct: number;
+  overallAccuracyFormatted: string;
+  qualifiedTotal: number;
+  qualifiedBenar: number;
+  qualifiedSalah: number;
+  qualifiedSeri: number;
+  qualifiedDecided: number;
+  qualifiedAccuracyPct: number;
+  qualifiedAccuracyFormatted: string;
+}
+
+export function computeAccuracyStats(
+  entries: HistorySlotEntry[],
+  threshold = DEFAULT_QUALIFIED_THRESHOLD
+): AccuracyBreakdownStats {
   let benar = 0;
   let salah = 0;
   let seri = 0;
+  let qualifiedBenar = 0;
+  let qualifiedSalah = 0;
+  let qualifiedSeri = 0;
+  let qualifiedTotal = 0;
+
   for (const e of entries) {
     if (e.status === 'BENAR') benar++;
     else if (e.status === 'SALAH') salah++;
     else seri++;
+
+    const initProb = e.initialWinProbPct ?? 50;
+    const isQual =
+      threshold === DEFAULT_QUALIFIED_THRESHOLD
+        ? e.isQualifiedSignal ?? initProb >= threshold
+        : initProb >= threshold;
+
+    if (isQual) {
+      qualifiedTotal++;
+      if (e.status === 'BENAR') qualifiedBenar++;
+      else if (e.status === 'SALAH') qualifiedSalah++;
+      else qualifiedSeri++;
+    }
   }
+
   const decided = benar + salah;
-  const accuracyPct = decided > 0 ? Math.round((benar / decided) * 100) : 0;
-  const accuracyFormatted =
+  const overallAccuracyPct =
+    decided > 0 ? Math.round((benar / decided) * 100) : 0;
+  const overallAccuracyFormatted =
     decided > 0 ? ((benar / decided) * 100).toFixed(1) : '0.0';
+
+  const qualifiedDecided = qualifiedBenar + qualifiedSalah;
+  const qualifiedAccuracyPct =
+    qualifiedDecided > 0
+      ? Math.round((qualifiedBenar / qualifiedDecided) * 100)
+      : 0;
+  const qualifiedAccuracyFormatted =
+    qualifiedDecided > 0
+      ? ((qualifiedBenar / qualifiedDecided) * 100).toFixed(1)
+      : '0.0';
+
   return {
     total: entries.length,
     benar,
     salah,
     seri,
     decided,
-    accuracyPct,
-    accuracyFormatted,
+    overallAccuracyPct,
+    overallAccuracyFormatted,
+    qualifiedTotal,
+    qualifiedBenar,
+    qualifiedSalah,
+    qualifiedSeri,
+    qualifiedDecided,
+    qualifiedAccuracyPct,
+    qualifiedAccuracyFormatted,
   };
+}
+
+export interface AuditRowStat {
+  key: string;
+  label: string;
+  total: number;
+  benar: number;
+  salah: number;
+  seri: number;
+  decided: number;
+  accuracyPct: number;
+  accuracyFormatted: string;
+}
+
+export const AUDIT_SIGNAL_META: Array<{ id: string; label: string }> = [
+  { id: 'BULL_TRAP', label: '⚠️ Bull Trap' },
+  { id: 'BEAR_TRAP', label: '🐋 Bear Trap' },
+  { id: 'WHALE_ABSORPTION', label: '🛡️ Whale Absorption' },
+  { id: 'REVERSAL_UP', label: '🔄 Reversal Up' },
+  { id: 'REVERSAL_DOWN', label: '🔄 Reversal Down' },
+  { id: 'BULL_MOMENTUM', label: '🚀 Bull Momentum' },
+  { id: 'BEAR_MOMENTUM', label: '🔻 Bear Momentum' },
+];
+
+function summarizeSubset(
+  key: string,
+  label: string,
+  subset: HistorySlotEntry[]
+): AuditRowStat {
+  let benar = 0;
+  let salah = 0;
+  let seri = 0;
+  for (const e of subset) {
+    if (e.status === 'BENAR') benar++;
+    else if (e.status === 'SALAH') salah++;
+    else seri++;
+  }
+  const decided = benar + salah;
+  return {
+    key,
+    label,
+    total: subset.length,
+    benar,
+    salah,
+    seri,
+    decided,
+    accuracyPct: decided > 0 ? Math.round((benar / decided) * 100) : 0,
+    accuracyFormatted:
+      decided > 0 ? ((benar / decided) * 100).toFixed(1) : '0.0',
+  };
+}
+
+function getEffectiveSignalTags(entry: HistorySlotEntry): string[] {
+  if (Array.isArray(entry.signalTags) && entry.signalTags.length > 0) {
+    return entry.signalTags;
+  }
+  if (entry.whaleTrapSignal === 'BULL_TRAP_SHORT') return ['BULL_TRAP'];
+  if (entry.whaleTrapSignal === 'BEAR_TRAP_LONG') return ['BEAR_TRAP'];
+  if (entry.whaleTrapSignal === 'ABSORPTION') return ['WHALE_ABSORPTION'];
+  return [];
+}
+
+export function computeAuditBreakdown(entries: HistorySlotEntry[]): {
+  tiers: AuditRowStat[];
+  signals: AuditRowStat[];
+} {
+  const tierDefs = [
+    { key: '50-54', label: '50–54% (Zona Hening)', min: 0, max: 54 },
+    { key: '55-59', label: '55–59% (Menengah)', min: 55, max: 59 },
+    { key: '60+', label: '≥60% (Keyakinan Tinggi)', min: 60, max: 100 },
+  ];
+
+  const tiers = tierDefs.map((t) =>
+    summarizeSubset(
+      t.key,
+      t.label,
+      entries.filter((e) => {
+        const p = e.initialWinProbPct ?? 50;
+        return p >= t.min && p <= t.max;
+      })
+    )
+  );
+
+  const signals = AUDIT_SIGNAL_META.map((s) =>
+    summarizeSubset(
+      s.id,
+      s.label,
+      entries.filter((e) => getEffectiveSignalTags(e).includes(s.id))
+    )
+  );
+
+  return { tiers, signals };
 }
 
 export function formatRemainingMMSS(slotEndMs: number, nowMs: number): string {
@@ -116,7 +271,10 @@ export function formatWhaleLabel(signal?: WhaleTrapSignal): string {
   }
 }
 
-export function findOpenSlotBerjalan(candles: Candle1m[], slotStartMs: number): number {
+export function findOpenSlotBerjalan(
+  candles: Candle1m[],
+  slotStartMs: number
+): number {
   if (candles.length === 0) return 0;
   for (let i = 0; i < candles.length; i++) {
     if (candles[i].timestamp >= slotStartMs) {
@@ -126,8 +284,14 @@ export function findOpenSlotBerjalan(candles: Candle1m[], slotStartMs: number): 
   return candles[candles.length - 1].close;
 }
 
-export function findCloseForSlot(candles: Candle1m[], slotStartMs: number, slotEndMs: number): number {
-  const inside = candles.filter((c) => c.timestamp >= slotStartMs && c.timestamp < slotEndMs);
+export function findCloseForSlot(
+  candles: Candle1m[],
+  slotStartMs: number,
+  slotEndMs: number
+): number {
+  const inside = candles.filter(
+    (c) => c.timestamp >= slotStartMs && c.timestamp < slotEndMs
+  );
   if (inside.length > 0) {
     return inside[inside.length - 1].close;
   }
@@ -171,9 +335,18 @@ export function performInstantBackfill(
         ? slotCandles[slotCandles.length - 1].close
         : openPrice;
 
-    const locked = kunciPrediksiSebelumSlot(
-      candlesSebelumSlot.length > 0 ? candlesSebelumSlot : candles.slice(0, 15),
-      openPrice
+    const inputCandles =
+      candlesSebelumSlot.length > 0
+        ? candlesSebelumSlot
+        : candles.slice(0, 15);
+    const locked = kunciPrediksiSebelumSlot(inputCandles, openPrice);
+    const preBadges = evaluasiSinyalPasarDinamis(
+      inputCandles,
+      slotStartMs,
+      openPrice,
+      locked.currentSlot,
+      locked.initialWinProbPct,
+      []
     );
 
     const status = evaluateSlotOutcome(locked.currentSlot, openPrice, closePrice);
@@ -188,10 +361,32 @@ export function performInstantBackfill(
       evaluatedAtMs: slotEndMs,
       isBackfilled: true,
       whaleTrapSignal: locked.whaleTrapSignal,
+      initialWinProbPct: locked.initialWinProbPct,
+      isQualifiedSignal:
+        locked.initialWinProbPct >= DEFAULT_QUALIFIED_THRESHOLD,
+      signalTags: preBadges.map((b) => b.id),
+      microstructureUsed: false,
     });
   }
 
   return backfilled;
+}
+
+function normalizeHistoryEntry(entry: HistorySlotEntry): HistorySlotEntry {
+  const initialWinProbPct = entry.initialWinProbPct ?? 50;
+  const isQualifiedSignal =
+    entry.isQualifiedSignal ?? initialWinProbPct >= DEFAULT_QUALIFIED_THRESHOLD;
+  const signalTags = Array.isArray(entry.signalTags)
+    ? entry.signalTags
+    : getEffectiveSignalTags(entry);
+
+  return {
+    ...entry,
+    initialWinProbPct,
+    isQualifiedSignal,
+    signalTags,
+    microstructureUsed: entry.microstructureUsed ?? false,
+  };
 }
 
 export function loadPersistedRollerData(): PersistedRollerData | null {
@@ -200,7 +395,33 @@ export function loadPersistedRollerData(): PersistedRollerData | null {
     if (!raw) return null;
     const parsed = JSON.parse(raw) as PersistedRollerData;
     if (!parsed || !Array.isArray(parsed.history)) return null;
-    return parsed;
+
+    const normalizedHistory = parsed.history.map(normalizeHistoryEntry);
+    let normalizedActive = parsed.activeSlot;
+    if (normalizedActive) {
+      const initProb = normalizedActive.initialWinProbPct ?? 50;
+      normalizedActive = {
+        ...normalizedActive,
+        initialWinProbPct: initProb,
+        isQualifiedSignal:
+          normalizedActive.isQualifiedSignal ??
+          initProb >= DEFAULT_QUALIFIED_THRESHOLD,
+        signalTags: Array.isArray(normalizedActive.signalTags)
+          ? normalizedActive.signalTags
+          : (normalizedActive.activeBadges ?? []).map((b) => b.id),
+        microstructureUsed: normalizedActive.microstructureUsed ?? false,
+        activeBadges: Array.isArray(normalizedActive.activeBadges)
+          ? normalizedActive.activeBadges
+          : [],
+        lastUpdatedMs: normalizedActive.lastUpdatedMs ?? Date.now(),
+      };
+    }
+
+    return {
+      version: parsed.version ?? 1,
+      history: normalizedHistory,
+      activeSlot: normalizedActive,
+    };
   } catch {
     return null;
   }
@@ -233,10 +454,9 @@ export function reconcileElapsedSlots(
 ): HistorySlotEntry[] {
   const currentSlotStart = getSlotStartMs(nowMs);
   const existingEndSet = new Set(savedHistory.map((h) => h.slotEndMs));
-  const updatedHistory = [...savedHistory];
+  const updatedHistory = savedHistory.map(normalizeHistoryEntry);
 
   if (savedActive && savedActive.slotEndMs <= currentSlotStart) {
-    // Evaluate the saved active slot that has now closed
     if (!existingEndSet.has(savedActive.slotEndMs)) {
       const closePrice = findCloseForSlot(
         candles,
@@ -248,6 +468,14 @@ export function reconcileElapsedSlots(
         savedActive.openPrice,
         closePrice
       );
+      const initProb =
+        savedActive.initialWinProbPct ?? savedActive.winProbabilityPct ?? 50;
+      const tags =
+        Array.isArray(savedActive.signalTags) &&
+        savedActive.signalTags.length > 0
+          ? savedActive.signalTags
+          : (savedActive.activeBadges ?? []).map((b) => b.id);
+
       updatedHistory.push({
         slotStartMs: savedActive.slotStartMs,
         slotEndMs: savedActive.slotEndMs,
@@ -257,6 +485,12 @@ export function reconcileElapsedSlots(
         status,
         evaluatedAtMs: savedActive.slotEndMs,
         whaleTrapSignal: savedActive.whaleTrapSignal,
+        initialWinProbPct: initProb,
+        isQualifiedSignal:
+          savedActive.isQualifiedSignal ??
+          initProb >= DEFAULT_QUALIFIED_THRESHOLD,
+        signalTags: tags,
+        microstructureUsed: savedActive.microstructureUsed ?? false,
       });
       existingEndSet.add(savedActive.slotEndMs);
     }

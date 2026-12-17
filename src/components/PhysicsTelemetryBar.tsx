@@ -3,6 +3,7 @@ import { ChevronDown, FastForward, RotateCcw, StepForward } from 'lucide-react';
 import { formatWhaleLabel } from '../engine/rollerState';
 import type {
   DataSourceType,
+  MarketMicrostructure,
   UqcpePhysicsParams,
   WhaleTrapSignal,
 } from '../types/roller';
@@ -11,6 +12,7 @@ import { PWAInstallButton } from './PWAInstallButton';
 interface PhysicsTelemetryBarProps {
   physics: UqcpePhysicsParams | null;
   whaleTrapSignal: WhaleTrapSignal;
+  microstructure: MarketMicrostructure | null;
   dataSource: DataSourceType;
   simOffsetMinutes: number;
   isSimulating: boolean;
@@ -29,6 +31,7 @@ const SOURCE_LABELS: Record<DataSourceType, string> = {
 export const PhysicsTelemetryBar: React.FC<PhysicsTelemetryBarProps> = ({
   physics,
   whaleTrapSignal,
+  microstructure,
   dataSource,
   simOffsetMinutes,
   isSimulating,
@@ -38,6 +41,9 @@ export const PhysicsTelemetryBar: React.FC<PhysicsTelemetryBarProps> = ({
 }) => {
   const [isOpen, setIsOpen] = useState(false);
   const effectiveSource = simOffsetMinutes > 0 ? 'simulation' : dataSource;
+
+  const depthConnected = Boolean(microstructure?.depthConnected);
+  const futuresConnected = Boolean(microstructure?.futuresConnected);
 
   return (
     <aside
@@ -82,6 +88,51 @@ export const PhysicsTelemetryBar: React.FC<PhysicsTelemetryBarProps> = ({
             </span>
           </div>
 
+          {/* Indikator Koneksi Mikrostruktur Order Book depth20 & Futures */}
+          <div className="mb-2.5 grid grid-cols-2 gap-2">
+            <div className="flex items-center justify-between rounded-xl border border-[#30363D]/50 bg-[#0D1117]/70 px-2.5 py-1.5 text-[10px]">
+              <span className="flex items-center gap-1.5 text-[#C9D1D9] font-semibold">
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    depthConnected ? 'bg-[#3FB950]' : 'bg-[#6E7681]'
+                  }`}
+                  aria-hidden="true"
+                />
+                Order Book depth20
+              </span>
+              <span
+                className={`font-mono-tabular font-bold ${
+                  depthConnected ? 'text-[#3FB950]' : 'text-[#8B949E]'
+                }`}
+              >
+                {depthConnected && microstructure
+                  ? `OBI ${microstructure.obi20 >= 0 ? '+' : ''}${microstructure.obi20.toFixed(2)}`
+                  : 'Offline'}
+              </span>
+            </div>
+
+            <div className="flex items-center justify-between rounded-xl border border-[#30363D]/50 bg-[#0D1117]/70 px-2.5 py-1.5 text-[10px]">
+              <span className="flex items-center gap-1.5 text-[#C9D1D9] font-semibold">
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    futuresConnected ? 'bg-[#3FB950]' : 'bg-[#D29922]'
+                  }`}
+                  aria-hidden="true"
+                />
+                Futures Taker/OI
+              </span>
+              <span
+                className={`font-mono-tabular font-bold ${
+                  futuresConnected ? 'text-[#3FB950]' : 'text-[#8B949E]'
+                }`}
+              >
+                {futuresConnected && microstructure
+                  ? `${microstructure.takerBuySellRatio.toFixed(2)}x`
+                  : 'Netral (0)'}
+              </span>
+            </div>
+          </div>
+
           {/* 4 Parameter Fisika dengan Sub-label Bahasa Indonesia */}
           <div className="grid grid-cols-2 gap-2">
             <div
@@ -102,7 +153,7 @@ export const PhysicsTelemetryBar: React.FC<PhysicsTelemetryBarProps> = ({
             </div>
 
             <div
-              title="Kecepatan drift kinetik dari aliran order, struktur candle, dan anti-whale-trap"
+              title="Kecepatan drift kinetik dari aliran order, order book depth20, futures taker, dan anti-whale-trap"
               className="rounded-xl border border-[#30363D]/50 bg-[#0D1117]/70 px-3 py-2"
             >
               <div className="flex items-center justify-between">
@@ -173,7 +224,10 @@ export const PhysicsTelemetryBar: React.FC<PhysicsTelemetryBarProps> = ({
               onClick={onSimulatePlus1m}
               className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-[#30363D] bg-[#21262D] px-3 py-1.5 text-xs font-semibold text-[#E6EDF3] transition-colors hover:border-[#58A6FF]/60 hover:bg-[#2B313A] disabled:opacity-50 whitespace-nowrap cursor-pointer"
             >
-              <StepForward className="h-3.5 w-3.5 text-[#58A6FF]" aria-hidden="true" />
+              <StepForward
+                className="h-3.5 w-3.5 text-[#58A6FF]"
+                aria-hidden="true"
+              />
               Simulasi +1m
             </button>
 

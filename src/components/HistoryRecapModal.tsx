@@ -2,6 +2,8 @@ import React, { useMemo, useState } from 'react';
 import { Trash2, X } from 'lucide-react';
 import {
   computeAccuracyStats,
+  computeAuditBreakdown,
+  DEFAULT_CONFIDENCE_THRESHOLD,
   formatIndonesianDateUpper,
   formatSlotHHMM,
   formatUSD,
@@ -11,6 +13,8 @@ import type { HistorySlotEntry } from '../types/roller';
 import { DirectionIndicator } from './DirectionIndicator';
 
 type TimeFilter = 'today' | '7d' | 'all';
+type SignalViewMode = 'qualified' | 'all';
+const THRESHOLD_OPTIONS = [55, 58, 60, 63] as const;
 
 interface HistoryRecapModalProps {
   isOpen: boolean;
@@ -27,10 +31,14 @@ export const HistoryRecapModal: React.FC<HistoryRecapModalProps> = ({
   nowMs,
   onResetHistory,
 }) => {
-  const [filter, setFilter] = useState<TimeFilter>('all');
+  const [timeFilter, setTimeFilter] = useState<TimeFilter>('all');
+  const [signalView, setSignalView] = useState<SignalViewMode>('qualified');
+  const [threshold, setThreshold] = useState<number>(
+    DEFAULT_CONFIDENCE_THRESHOLD
+  );
   const [confirmReset, setConfirmReset] = useState(false);
 
-  const filteredHistory = useMemo(() => {
+  const timeFilteredHistory = useMemo(() => {
     const startOfToday = new Date(nowMs);
     startOfToday.setHours(0, 0, 0, 0);
     const todayMs = startOfToday.getTime();
@@ -38,18 +46,45 @@ export const HistoryRecapModal: React.FC<HistoryRecapModalProps> = ({
 
     return history
       .filter((entry) => {
-        if (filter === 'today') return entry.slotEndMs >= todayMs;
-        if (filter === '7d') return entry.slotEndMs >= sevenDaysAgoMs;
+        if (timeFilter === 'today') return entry.slotEndMs >= todayMs;
+        if (timeFilter === '7d') return entry.slotEndMs >= sevenDaysAgoMs;
         return true;
       })
       .slice()
       .sort((a, b) => b.slotEndMs - a.slotEndMs);
-  }, [history, filter, nowMs]);
+  }, [history, timeFilter, nowMs]);
+
+  const displayedHistory = useMemo(() => {
+    if (signalView === 'all') return timeFilteredHistory;
+    return timeFilteredHistory.filter(
+      (entry) => (entry.initialWinProbPct ?? 50) >= threshold
+    );
+  }, [timeFilteredHistory, signalView, threshold]);
+
+  const auditData = useMemo(
+    () => computeAuditBreakdown(timeFilteredHistory),
+    [timeFilteredHistory]
+  );
 
   if (!isOpen) return null;
 
-  const { total, benar, salah, seri, accuracyFormatted } =
-    computeAccuracyStats(filteredHistory);
+  const statsAll = computeAccuracyStats(timeFilteredHistory, threshold);
+  const statsShown =
+    signalView === 'qualified'
+      ? {
+          total: statsAll.qualifiedTotal,
+          benar: statsAll.qualifiedBenar,
+          salah: statsAll.qualifiedSalah,
+          seri: statsAll.qualifiedSeri,
+          accuracyFormatted: statsAll.qualifiedAccuracyFormatted,
+        }
+      : {
+          total: statsAll.total,
+          benar: statsAll.benar,
+          salah: statsAll.salah,
+          seri: statsAll.seri,
+          accuracyFormatted: statsAll.overallAccuracyFormatted,
+        };
 
   const handleConfirmReset = () => {
     onResetHistory();
@@ -71,10 +106,11 @@ export const HistoryRecapModal: React.FC<HistoryRecapModalProps> = ({
               id="recap-modal-title"
               className="text-base font-extrabold tracking-wide text-[#F0F6FC] uppercase"
             >
-              RIWAYAT &amp; REKAPITULASI
+              RIWAYAT &amp; AUDIT AKURASI MANDIRI
             </h2>
             <p className="mt-0.5 text-xs text-[#8B949E]">
-              Log evaluasi prediksi kelipatan 5 menit UQCPE-5m (Non-Repainting)
+              Evaluasi UQCPE-5m (Non-Repainting) dengan Filter Zona Hening &amp;
+              Pola Sinyal
             </p>
           </div>
           <button
@@ -89,18 +125,79 @@ export const HistoryRecapModal: React.FC<HistoryRecapModalProps> = ({
 
         {/* Konten Scrollable */}
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+          {/* Pengalih Sinyal Terfilter vs Semua Slot + Ambang Filter */}
+          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-[#30363D] bg-[#0D1117]/80 p-3">
+            <div
+              className="inline-flex rounded-xl border border-[#30363D] bg-[#161B22] p-1"
+              role="tablist"
+              aria-label="Mode tampilan sinyal"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={signalView === 'qualified'}
+                onClick={() => setSignalView('qualified')}
+                className={`min-h-[34px] rounded-lg px-3 py-1 text-xs font-bold transition-colors whitespace-nowrap cursor-pointer ${
+                  signalView === 'qualified'
+                    ? 'bg-[#D29922]/20 text-[#F7931A] border border-[#D29922]/50'
+                    : 'text-[#8B949E] hover:text-[#E6EDF3]'
+                }`}
+              >
+                Sinyal Terfilter (≥{threshold}%)
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={signalView === 'all'}
+                onClick={() => setSignalView('all')}
+                className={`min-h-[34px] rounded-lg px-3 py-1 text-xs font-bold transition-colors whitespace-nowrap cursor-pointer ${
+                  signalView === 'all'
+                    ? 'bg-[#21262D] text-white border border-[#30363D]'
+                    : 'text-[#8B949E] hover:text-[#E6EDF3]'
+                }`}
+              >
+                Semua Slot ({statsAll.total})
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <span className="text-[11px] font-medium text-[#8B949E]">
+                Ambang:
+              </span>
+              {THRESHOLD_OPTIONS.map((opt) => (
+                <button
+                  key={opt}
+                  type="button"
+                  onClick={() => {
+                    setThreshold(opt);
+                    setSignalView('qualified');
+                  }}
+                  className={`min-h-[30px] rounded-lg border px-2 py-0.5 font-mono-tabular text-[11px] font-bold transition-colors cursor-pointer ${
+                    threshold === opt
+                      ? 'border-[#F7931A] bg-[#F7931A]/15 text-[#F7931A]'
+                      : 'border-[#30363D] bg-[#161B22] text-[#8B949E] hover:text-white'
+                  }`}
+                >
+                  {opt}%
+                </button>
+              ))}
+            </div>
+          </div>
+
           {/* Kartu Statistik */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
             <div className="rounded-2xl border border-[#30363D] bg-[#0D1117]/70 p-3">
               <div className="text-[11px] font-medium text-[#8B949E]">
-                Total Evaluasi
+                {signalView === 'qualified'
+                  ? `Lolos Filter ≥${threshold}%`
+                  : 'Total Evaluasi'}
               </div>
               <div className="mt-1 font-mono-tabular text-xl font-extrabold text-white">
-                {total}
+                {statsShown.total}
               </div>
-              {seri > 0 && (
+              {statsShown.seri > 0 && (
                 <div className="mt-0.5 font-mono-tabular text-[10px] text-[#8B949E]">
-                  Seri (Doji): {seri}
+                  Seri (Doji): {statsShown.seri}
                 </div>
               )}
             </div>
@@ -109,7 +206,7 @@ export const HistoryRecapModal: React.FC<HistoryRecapModalProps> = ({
                 BENAR
               </div>
               <div className="mt-1 font-mono-tabular text-xl font-extrabold text-[#3FB950]">
-                {benar}
+                {statsShown.benar}
               </div>
             </div>
             <div className="rounded-2xl border border-[#F85149]/40 bg-[#F85149]/10 p-3">
@@ -117,15 +214,86 @@ export const HistoryRecapModal: React.FC<HistoryRecapModalProps> = ({
                 SALAH
               </div>
               <div className="mt-1 font-mono-tabular text-xl font-extrabold text-[#F85149]">
-                {salah}
+                {statsShown.salah}
               </div>
             </div>
             <div className="rounded-2xl border border-[#D29922]/40 bg-[#D29922]/10 p-3">
               <div className="text-[11px] font-medium text-[#D29922]">
-                Akurasi
+                {signalView === 'qualified'
+                  ? `Akurasi (≥${threshold}%)`
+                  : 'Akurasi Semua'}
               </div>
               <div className="mt-1 font-mono-tabular text-xl font-extrabold text-white">
-                {accuracyFormatted}%
+                {statsShown.accuracyFormatted}%
+              </div>
+              <div className="mt-0.5 font-mono-tabular text-[10px] text-[#8B949E]">
+                {signalView === 'qualified'
+                  ? `Semua: ${statsAll.overallAccuracyFormatted}%`
+                  : `Filter ≥${threshold}%: ${statsAll.qualifiedAccuracyFormatted}%`}
+              </div>
+            </div>
+          </div>
+
+          {/* Audit Akurasi per Tier & Pola Sinyal */}
+          <div className="rounded-2xl border border-[#30363D] bg-[#0D1117]/65 p-3.5">
+            <h3 className="text-[11px] font-bold tracking-wider text-[#F0F6FC] uppercase">
+              Audit Akurasi per Tier &amp; Pola Sinyal
+            </h3>
+            <div className="mt-2.5 grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {/* Tabel 3 Tier Keyakinan */}
+              <div className="overflow-hidden rounded-xl border border-[#30363D]/70 bg-[#161B22]/70">
+                <table className="w-full border-collapse text-left text-[11px]">
+                  <thead>
+                    <tr className="border-b border-[#30363D]/70 text-[10px] font-bold text-[#8B949E] uppercase">
+                      <th className="px-2.5 py-2">Tier Keyakinan</th>
+                      <th className="px-2 py-2 text-right">B / S</th>
+                      <th className="px-2.5 py-2 text-right">Win Rate</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#30363D]/40">
+                    {auditData.tiers.map((row) => (
+                      <tr key={row.key}>
+                        <td className="px-2.5 py-1.5 font-medium text-[#E6EDF3]">
+                          {row.label}
+                        </td>
+                        <td className="px-2 py-1.5 text-right font-mono-tabular text-[#8B949E]">
+                          {row.benar}/{row.salah}
+                        </td>
+                        <td className="px-2.5 py-1.5 text-right font-mono-tabular font-bold text-[#F0F6FC]">
+                          {row.decided > 0 ? `${row.accuracyFormatted}%` : '--'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* Tabel Jenis Sinyal */}
+              <div className="overflow-hidden rounded-xl border border-[#30363D]/70 bg-[#161B22]/70">
+                <table className="w-full border-collapse text-left text-[11px]">
+                  <thead>
+                    <tr className="border-b border-[#30363D]/70 text-[10px] font-bold text-[#8B949E] uppercase">
+                      <th className="px-2.5 py-2">Pola Sinyal</th>
+                      <th className="px-2 py-2 text-right">B / S</th>
+                      <th className="px-2.5 py-2 text-right">Win Rate</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#30363D]/40">
+                    {auditData.signals.map((row) => (
+                      <tr key={row.key}>
+                        <td className="px-2.5 py-1.5 font-medium text-[#E6EDF3]">
+                          {row.label}
+                        </td>
+                        <td className="px-2 py-1.5 text-right font-mono-tabular text-[#8B949E]">
+                          {row.benar}/{row.salah}
+                        </td>
+                        <td className="px-2.5 py-1.5 text-right font-mono-tabular font-bold text-[#F0F6FC]">
+                          {row.decided > 0 ? `${row.accuracyFormatted}%` : '--'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             </div>
           </div>
@@ -144,14 +312,14 @@ export const HistoryRecapModal: React.FC<HistoryRecapModalProps> = ({
                   { id: 'all', label: 'Semua Waktu (All-Time)' },
                 ] as const
               ).map((tab) => {
-                const active = filter === tab.id;
+                const active = timeFilter === tab.id;
                 return (
                   <button
                     key={tab.id}
                     type="button"
                     role="tab"
                     aria-selected={active}
-                    onClick={() => setFilter(tab.id)}
+                    onClick={() => setTimeFilter(tab.id)}
                     className={`min-h-[34px] rounded-lg px-3 py-1 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
                       active
                         ? 'bg-[#21262D] text-white border border-[#30363D]'
@@ -173,22 +341,26 @@ export const HistoryRecapModal: React.FC<HistoryRecapModalProps> = ({
                   <th className="px-3.5 py-2.5">Slot Jam</th>
                   <th className="px-3.5 py-2.5 text-right">Harga Open</th>
                   <th className="px-3.5 py-2.5 text-right">Harga Close</th>
-                  <th className="px-3.5 py-2.5 text-center">Prediksi &amp; Pola Whale</th>
+                  <th className="px-3.5 py-2.5 text-center">
+                    Prediksi &amp; Keyakinan
+                  </th>
                   <th className="px-3.5 py-2.5 text-right">Status</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#30363D]/60">
-                {filteredHistory.length === 0 ? (
+                {displayedHistory.length === 0 ? (
                   <tr>
                     <td
                       colSpan={5}
                       className="px-4 py-8 text-center text-xs text-[#8B949E]"
                     >
-                      Belum ada riwayat evaluasi untuk rentang waktu ini.
+                      {signalView === 'qualified'
+                        ? `Belum ada slot dengan keyakinan awal ≥${threshold}% pada rentang waktu ini. Coba beralih ke "Semua Slot" atau turunkan ambang.`
+                        : 'Belum ada riwayat evaluasi untuk rentang waktu ini.'}
                     </td>
                   </tr>
                 ) : (
-                  filteredHistory.map((item) => {
+                  displayedHistory.map((item) => {
                     const badgeStyle =
                       item.status === 'BENAR'
                         ? 'border-[#3FB950]/55 bg-[#3FB950]/12 text-[#3FB950]'
@@ -198,6 +370,8 @@ export const HistoryRecapModal: React.FC<HistoryRecapModalProps> = ({
 
                     const hasWhaleAnomaly =
                       item.whaleTrapSignal && item.whaleTrapSignal !== 'NONE';
+                    const initProb = item.initialWinProbPct ?? 50;
+                    const isQuiet = initProb < threshold;
 
                     return (
                       <tr
@@ -220,9 +394,20 @@ export const HistoryRecapModal: React.FC<HistoryRecapModalProps> = ({
                         </td>
                         <td className="px-3.5 py-2.5 text-center">
                           <div className="inline-flex flex-col items-center gap-1">
-                            <DirectionIndicator
-                              direction={item.predictedDirection}
-                            />
+                            <div className="flex items-center gap-1.5">
+                              <DirectionIndicator
+                                direction={item.predictedDirection}
+                              />
+                              <span
+                                className={`rounded-md border px-1.5 py-0.5 font-mono-tabular text-[10px] font-bold ${
+                                  isQuiet
+                                    ? 'border-[#30363D] bg-[#21262D]/70 text-[#8B949E]'
+                                    : 'border-[#D29922]/50 bg-[#D29922]/15 text-[#F7931A]'
+                                }`}
+                              >
+                                {initProb}%{isQuiet ? ' • Hening' : ''}
+                              </span>
+                            </div>
                             {hasWhaleAnomaly && (
                               <span className="text-[10px] font-medium text-[#F7931A] whitespace-nowrap">
                                 {formatWhaleLabel(item.whaleTrapSignal)}

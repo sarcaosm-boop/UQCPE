@@ -4,6 +4,7 @@ import { HistoryRecapModal } from './components/HistoryRecapModal';
 import { PhysicsTelemetryBar } from './components/PhysicsTelemetryBar';
 import {
   clearPersistedRollerData,
+  DEFAULT_CONFIDENCE_THRESHOLD,
   evaluateSlotOutcome,
   findOpenSlotBerjalan,
   getSlotEndMs,
@@ -21,7 +22,9 @@ import {
 } from './engine/uqcpe5m';
 import { useOnlineStatus } from './hooks/usePWAInstall';
 import {
+  createNeutralMicrostructure,
   fetchLatestCandles1m,
+  fetchMarketMicrostructure,
   synthesizeNextMinuteCandle,
 } from './services/binanceService';
 import type {
@@ -29,6 +32,7 @@ import type {
   Candle1m,
   DataSourceType,
   HistorySlotEntry,
+  MarketMicrostructure,
   UqcpePhysicsParams,
 } from './types/roller';
 
@@ -45,6 +49,9 @@ export default function App() {
   const [history, setHistory] = useState<HistorySlotEntry[]>([]);
   const [activeSlot, setActiveSlot] = useState<ActiveSlotState | null>(null);
   const [physics, setPhysics] = useState<UqcpePhysicsParams | null>(null);
+  const [microstructure, setMicrostructure] = useState<MarketMicrostructure>(
+    () => createNeutralMicrostructure()
+  );
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isSimulating, setIsSimulating] = useState<boolean>(false);
   const [isRecapOpen, setIsRecapOpen] = useState<boolean>(false);
@@ -54,6 +61,9 @@ export default function App() {
   const historyRef = useRef<HistorySlotEntry[]>([]);
   const activeSlotRef = useRef<ActiveSlotState | null>(null);
   const physicsRef = useRef<UqcpePhysicsParams | null>(null);
+  const microstructureRef = useRef<MarketMicrostructure>(
+    createNeutralMicrostructure()
+  );
   const simOffsetMsRef = useRef<number>(0);
   const lastProcessedMinuteRef = useRef<number>(
     Math.floor(Date.now() / ONE_MINUTE_MS) * ONE_MINUTE_MS
@@ -103,14 +113,16 @@ export default function App() {
       slotStartMs: number,
       slotEndMs: number,
       openPrice: number,
-      currentNowMs: number
+      currentNowMs: number,
+      micro?: MarketMicrostructure
     ): { active: ActiveSlotState; physics: UqcpePhysicsParams } => {
       const closedBeforeSlot = allCandles.filter(
         (c) => c.timestamp < slotStartMs
       );
       const locked = kunciPrediksiSebelumSlot(
         closedBeforeSlot.length > 0 ? closedBeforeSlot : allCandles,
-        openPrice
+        openPrice,
+        micro
       );
 
       // Hitung probabilitas berjalan pada menit saat ini tanpa mengubah arah terkunci
@@ -119,7 +131,8 @@ export default function App() {
         currentNowMs,
         slotEndMs,
         openPrice,
-        locked.currentSlot
+        locked.currentSlot,
+        micro
       );
 
       const activeBadges = evaluasiSinyalPasarDinamis(
@@ -144,6 +157,10 @@ export default function App() {
           next10mConfidencePct: locked.next10mConfidencePct,
           winProbabilityPct: running.winProbabilityPct,
           lossProbabilityPct: running.lossProbabilityPct,
+          isQualifiedSignal:
+            locked.initialWinProbPct >= DEFAULT_CONFIDENCE_THRESHOLD,
+          signalTags: activeBadges.map((b) => b.id),
+          microstructureUsed: locked.microstructureUsed,
           whaleTrapSignal: locked.whaleTrapSignal,
           activeBadges,
           lastEvaluatedMinuteMs:
@@ -162,7 +179,22 @@ export default function App() {
       isFetchingRef.current = true;
       try {
         const currentNowMs = Date.now();
-        const result = await fetchLatestCandles1m(currentNowMs);
+        const [candlesSettled, microSettled] = await Promise.allSettled([
+          fetchLatestCandles1m(currentNowMs),
+          fetchMarketMicrostructure(),
+        ]);
+
+        const result =
+          candlesSettled.status === 'fulfilled'
+            ? candlesSettled.value
+            : await fetchLatestCandles1m(currentNowMs);
+        const freshMicro =
+          microSettled.status === 'fulfilled'
+            ? microSettled.value
+            : createNeutralMicrostructure(currentNowMs);
+
+        microstructureRef.current = freshMicro;
+        setMicrostructure(freshMicro);
         setDataSource(result.source);
 
         const freshCandles = result.candles;
@@ -238,7 +270,8 @@ export default function App() {
             currentNowMs,
             slotEndMs,
             currentActive.openPrice,
-            currentActive.currentPrediction
+            currentActive.currentPrediction,
+            freshMicro
           );
           const activeBadges = evaluasiSinyalPasarDinamis(
             freshCandles,
@@ -248,11 +281,22 @@ export default function App() {
             running.winProbabilityPct,
             currentActive.activeBadges ?? []
           );
+          const resolvedInitialProb = initialWinProbPct ?? 50;
           nextActive = {
             ...currentActive,
-            initialWinProbPct: initialWinProbPct ?? 50,
+            initialWinProbPct: resolvedInitialProb,
             next5mConfidencePct: next5mConfidencePct ?? 50,
             next10mConfidencePct: next10mConfidencePct ?? 50,
+            isQualifiedSignal:
+              currentActive.isQualifiedSignal ??
+              resolvedInitialProb >= DEFAULT_CONFIDENCE_THRESHOLD,
+            signalTags:
+              Array.isArray(currentActive.signalTags) &&
+              currentActive.signalTags.length > 0
+                ? currentActive.signalTags
+                : activeBadges.map((b) => b.id),
+            microstructureUsed:
+              currentActive.microstructureUsed || running.microstructureUsed,
             whaleTrapSignal: currentActive.whaleTrapSignal ?? 'NONE',
             activeBadges,
             winProbabilityPct: running.winProbabilityPct,
@@ -269,7 +313,8 @@ export default function App() {
             slotStartMs,
             slotEndMs,
             openPrice,
-            currentNowMs
+            currentNowMs,
+            freshMicro
           );
           nextActive = lockedResult.active;
           nextPhysics = lockedResult.physics;
@@ -304,8 +349,24 @@ export default function App() {
 
       isFetchingRef.current = true;
       try {
-        const res = await fetchLatestCandles1m(effectiveNowMs);
+        const [candlesSettled, microSettled] = await Promise.allSettled([
+          fetchLatestCandles1m(effectiveNowMs),
+          fetchMarketMicrostructure(),
+        ]);
+
         if (simOffsetMsRef.current !== 0) return;
+        const res =
+          candlesSettled.status === 'fulfilled'
+            ? candlesSettled.value
+            : await fetchLatestCandles1m(effectiveNowMs);
+        const freshMicro =
+          microSettled.status === 'fulfilled'
+            ? microSettled.value
+            : microstructureRef.current;
+
+        microstructureRef.current = freshMicro;
+        setMicrostructure(freshMicro);
+
         const freshCandles = res.candles;
         const latestPrice =
           freshCandles[freshCandles.length - 1]?.close ?? 0;
@@ -316,7 +377,8 @@ export default function App() {
           effectiveNowMs,
           currentActive.slotEndMs,
           currentActive.openPrice,
-          currentActive.currentPrediction
+          currentActive.currentPrediction,
+          freshMicro
         );
 
         const activeBadges = evaluasiSinyalPasarDinamis(
@@ -330,6 +392,8 @@ export default function App() {
 
         const nextActive: ActiveSlotState = {
           ...currentActive,
+          microstructureUsed:
+            currentActive.microstructureUsed || running.microstructureUsed,
           activeBadges,
           winProbabilityPct: running.winProbabilityPct,
           lossProbabilityPct: running.lossProbabilityPct,
@@ -429,6 +493,7 @@ export default function App() {
           (h) => h.slotEndMs === baseActive.slotEndMs
         );
         if (!alreadyRecorded) {
+          const initProb = baseActive.initialWinProbPct ?? 50;
           nextHistory = [
             ...baseHistory,
             {
@@ -440,6 +505,14 @@ export default function App() {
               status,
               evaluatedAtMs: baseActive.slotEndMs,
               whaleTrapSignal: baseActive.whaleTrapSignal,
+              initialWinProbPct: initProb,
+              isQualifiedSignal:
+                baseActive.isQualifiedSignal ??
+                initProb >= DEFAULT_CONFIDENCE_THRESHOLD,
+              signalTags:
+                baseActive.signalTags ??
+                (baseActive.activeBadges ?? []).map((b) => b.id),
+              microstructureUsed: baseActive.microstructureUsed ?? false,
             },
           ];
         }
@@ -452,7 +525,8 @@ export default function App() {
           nextSlotStartMs,
           nextSlotEndMs,
           latestCandle.open,
-          nextNowMs
+          nextNowMs,
+          microstructureRef.current
         );
         nextActive = lockedResult.active;
         nextPhysics = lockedResult.physics;
@@ -463,7 +537,8 @@ export default function App() {
           nextNowMs,
           baseActive.slotEndMs,
           baseActive.openPrice,
-          baseActive.currentPrediction
+          baseActive.currentPrediction,
+          microstructureRef.current
         );
         const activeBadges = evaluasiSinyalPasarDinamis(
           nextCandles,
@@ -639,6 +714,7 @@ export default function App() {
         <PhysicsTelemetryBar
           physics={physics}
           whaleTrapSignal={activeSlot?.whaleTrapSignal ?? 'NONE'}
+          microstructure={microstructure}
           dataSource={dataSource}
           simOffsetMinutes={Math.round(simOffsetMs / ONE_MINUTE_MS)}
           isSimulating={isSimulating}
